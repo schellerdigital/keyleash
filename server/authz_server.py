@@ -25,6 +25,7 @@ import os
 import hashlib
 import secrets
 import shlex
+import ssl
 import subprocess
 import sys
 import threading
@@ -42,6 +43,8 @@ from cryptography.x509.oid import NameOID  # noqa: E402
 from kl import tpmstruct as ts  # noqa: E402
 from kl import keystore  # noqa: E402
 from kl import remote as kremote  # noqa: E402
+from kl import remotesign as ksigner  # noqa: E402
+from kl import siemrevoke  # noqa: E402
 from kl.common import LAB_ROOT, b64d, b64e, cfg, state_dir, write  # noqa: E402
 from kl.i18n import T, code, fields  # noqa: E402
 
@@ -49,6 +52,14 @@ LOCK = threading.RLock()
 
 
 # ------------------------------------------------------------ Zustand ------
+
+def _ok(fn):
+    try:
+        fn()
+        return True
+    except Exception:
+        return False
+
 
 class State:
     def __init__(self, d):
@@ -61,11 +72,19 @@ class State:
         self.remote_nonces = {}  # nonce hex -> (host, ablauf), nur für den Signaturdienst
         if os.path.exists(self.path):
             self.hosts = json.load(open(self.path))
+        # Freigabe neuer Maschinen (KEYLEASH_ENROLL_APPROVAL=1): host -> Antrag/Freigabe
+        self.approvals_path = os.path.join(d, "enroll-approvals.json")
+        self.approvals = json.load(open(self.approvals_path)) if os.path.exists(self.approvals_path) else {}
 
     def save(self):
         tmp = self.path + ".tmp"
         write(tmp, json.dumps(self.hosts, indent=2))
         os.replace(tmp, self.path)
+
+    def save_approvals(self):
+        tmp = self.approvals_path + ".tmp"
+        write(tmp, json.dumps(self.approvals, indent=2))
+        os.replace(tmp, self.approvals_path)
 
 
 def load_or_create_keys(d):
@@ -107,7 +126,12 @@ class Siem:
         if use_syslog:
             self.syslog = logging.getLogger("keyleash")
             self.syslog.setLevel(logging.INFO)
-            h = logging.handlers.SysLogHandler(address="/dev/log")
+            addr = cfg("KEYLEASH_SYSLOG_ADDR", "")   # leer: lokales /dev/log; sonst HOST:PORT (UDP)
+            if addr:
+                sh, sp = addr.rsplit(":", 1)
+                h = logging.handlers.SysLogHandler(address=(sh, int(sp)))
+            else:
+                h = logging.handlers.SysLogHandler(address="/dev/log")
             h.setFormatter(logging.Formatter("keyleash: %(message)s"))
             self.syslog.addHandler(h)
 
@@ -165,14 +189,21 @@ class Server:
         self.siem = Siem(os.path.join(d, "siem.jsonl"), args.syslog)
         self.pcrs = ts.parse_pcr_list(args.pcrs)
         self.cidrs = [ipaddress.ip_network(c) for c in args.allowed_cidrs.split(",") if c]
-        self.remote = kremote.RemoteKeys(d)
+        if ksigner.socket_path():   # Signaturdienst als eigener Prozess (server/remote_signer.py)
+            self.remote = ksigner.SignerKeys(ksigner.socket_path())
+        else:
+            self.remote = kremote.RemoteKeys(d)
 
     # ---- Provisionierung --------------------------------------------------
 
     def enroll_start(self, req, src):
         host = req["host"]
-        if req.get("token") != self.args.enroll_token:
+        if not secrets.compare_digest(str(req.get("token", "")), self.args.enroll_token):
             raise Denied("enrollment_token_falsch", "alarm")
+        if not host or len(host) > 64 or not host.replace("-", "").replace(".", "").replace("_", "").isalnum():
+            raise Denied("hostname_ungueltig", "warn")
+        if self.args.enroll_approval:
+            self.check_enroll_approval(host, req, src)
         ak = ts.parse_tpm2b_public(b64d(req["ak_pub"]))
         need = ts.A_FIXED_TPM | ts.A_FIXED_PARENT | ts.A_SENSITIVE_DATA_ORIGIN | ts.A_RESTRICTED | ts.A_SIGN
         if ak.attrs & need != need or ak.has(ts.A_DECRYPT):
@@ -195,6 +226,26 @@ class Server:
         self.siem.log("enroll_gestartet", host, src, ak_name=ak.name.hex())
         return {"credential": b64e(cred), "nonce": nonce.hex(),
                 "authz_name": self.authz_name.hex(), "pcrs": self.args.pcrs}
+
+    def check_enroll_approval(self, host, req, src):
+        """Neue oder erneut provisionierte Maschinen brauchen eine Freigabe durch die Administration.
+
+        Der erste Versuch legt einen Antrag mit dem Fingerabdruck des Endorsement Keys an. Die
+        Administration vergleicht ihn mit dem Wert, den die Maschine vor Ort anzeigt, und gibt frei
+        (keyleash-admin enroll-approve HOST FINGERABDRUCK). Die Freigabe gilt einmal und nur für
+        genau diesen EK.
+        """
+        ek_fp = hashlib.sha256(b64d(req["ek_pub"])).hexdigest()
+        a = self.state.approvals.get(host)
+        if a and a.get("approved") and secrets.compare_digest(a.get("ek_sha256", ""), ek_fp):
+            return
+        known = host in self.state.hosts
+        self.state.approvals[host] = {"ek_sha256": ek_fp, "approved": False, "src": src,
+                                      "requested": int(time.time()), "reenroll": known}
+        self.state.save_approvals()
+        self.siem.log("enroll_wartet_auf_freigabe", host, src, "alarm" if known else "warn",
+                      ek_sha256=ek_fp, erneut=known)
+        raise Denied("enroll_freigabe_ausstehend", "info", ek_sha256=ek_fp)
 
     def enroll_finish(self, req, src):
         host = req["host"]
@@ -237,6 +288,8 @@ class Server:
             "expires_ts": 0, "missed_alarm": False,
         }
         self.state.save()
+        if self.state.approvals.pop(host, None) is not None:   # Freigabe ist verbraucht
+            self.state.save_approvals()
         self.siem.log("enroll_erfolgreich", host, src, key_name=key.name.hex(),
                       pcr_digest=q.pcr_digest.hex(), cert_serial=hex(cert.serial_number))
         return {"cert": cert.public_bytes(serialization.Encoding.PEM).decode(),
@@ -684,8 +737,8 @@ class Server:
                          fenster_s=int(self.args.sig_window))
         t0 = time.time()
         try:
-            sig = self.remote.sign(p["kid"], bytes.fromhex(digest_hex))
-        except Exception as e:   # NetHSM gesperrt, nicht erreichbar oder falsche Antwort
+            sig = self.remote.sign_for(host, purpose, p["kid"], req["nonce"], digest_hex, req["sig"])
+        except Exception as e:   # NetHSM gesperrt, Signer verweigert, nicht erreichbar oder falsche Antwort
             raise Denied("remote_signieren_fehlgeschlagen", "alarm", fehler=str(e)[:200])
         ms = int((time.time() - t0) * 1000)
         win.append([now, purpose])
@@ -734,6 +787,87 @@ class Server:
                       schluessel=self.remote.where)
         return {"ok": True, "purposes": purposes, "ca": self.ca_cert.public_bytes(serialization.Encoding.PEM).decode()}
 
+    # ---- SIEM-Rückkanal: nur sperren -----------------------------------------
+
+    def siem_keys(self):
+        """Öffentliche Ed25519-Schlüssel der SIEM/SOAR-Systeme (KEYLEASH_SIEM_PUB, kommagetrennt)."""
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        keys = []
+        for p in [x.strip() for x in (cfg("KEYLEASH_SIEM_PUB") or "").split(",") if x.strip()]:
+            p = p if os.path.isabs(p) else os.path.join(LAB_ROOT, p)
+            k = serialization.load_pem_public_key(open(p, "rb").read())
+            if isinstance(k, ed25519.Ed25519PublicKey):
+                keys.append(k)
+        return keys
+
+    def siem_map(self):
+        """Welche keyleash-Identitäten zu einem Gerät gehören (KEYLEASH_SIEM_MAP, JSON {asset: [host, …]}).
+        Das SIEM kann nur sperren, was hier steht – auch ein übernommenes SIEM nicht mehr."""
+        p = cfg("KEYLEASH_SIEM_MAP") or ""
+        if not p:
+            return {}
+        p = p if os.path.isabs(p) else os.path.join(LAB_ROOT, p)
+        return json.load(open(p)) if os.path.exists(p) else {}
+
+    def siem_revoke(self, req, src):
+        keys = self.siem_keys()
+        if not keys:
+            raise Denied("siem_rueckkanal_aus", "warn")
+        cidrs = [ipaddress.ip_network(c) for c in (cfg("KEYLEASH_SIEM_CIDRS") or "").split(",") if c.strip()]
+        if cidrs and not any(ipaddress.ip_address(src) in c for c in cidrs):
+            raise Denied("siem_quelle_unerlaubt", "alarm")
+        try:
+            sig = b64d(req["sig"])
+            msg = siemrevoke.message(req)
+        except Exception:
+            raise Denied("siem_signatur_falsch", "alarm")
+        if not any(_ok(lambda k=k: k.verify(sig, msg)) for k in keys):
+            raise Denied("siem_signatur_falsch", "alarm")
+        now = time.time()
+        skew = float(cfg("KEYLEASH_SIEM_SKEW", "120"))
+        if abs(now - float(req["ts"])) > skew:
+            raise Denied("siem_zeit_abweichung", "alarm", abweichung_s=round(now - float(req["ts"])))
+        seen = self.state.__dict__.setdefault("siem_nonces", {})
+        for k in [k for k, v in seen.items() if v < now]:
+            del seen[k]
+        if req["nonce"] in seen:
+            raise Denied("siem_wiederholung", "alarm")
+        seen[req["nonce"]] = now + 2 * skew
+        asset = str(req["asset"])
+        hosts = self.siem_map().get(asset)
+        if not hosts:
+            raise Denied("siem_asset_unbekannt", "alarm", asset=asset)
+        # Grenze gegen ein übernommenes SIEM, das alles sperren will
+        win = [t for t in self.state.__dict__.setdefault("siem_recent", []) if t > now - 60]
+        limit = int(cfg("KEYLEASH_SIEM_MAX_PER_MIN", "10"))
+        todo = [x for x in hosts if x in self.state.hosts and not self.state.hosts[x]["revoked"]]
+        if len(win) + len(todo) > limit:
+            raise Denied("siem_grenze", "alarm", asset=asset, grenze=limit)
+        done, unknown = [], [x for x in hosts if x not in self.state.hosts]
+        for host in hosts:
+            h = self.state.hosts.get(host)
+            if not h:
+                continue
+            already = h["revoked"]
+            h["revoked"] = True
+            h["siem_revoked"] = {"ts": int(now), "asset": asset, "regel": str(req.get("rule", ""))[:100],
+                                 "grund": str(req.get("reason", ""))[:200]}
+            self.siem.log("siem_gesperrt", host, src, "alarm", asset=asset, regel=req.get("rule", ""),
+                          grund=str(req.get("reason", ""))[:200],
+                          beleg=str(req.get("evidence", ""))[:siemrevoke.MAX_EVIDENCE], schon_gesperrt=already)
+            if not already:
+                win.append(now)
+                self.run_hook("revoke", host, src)
+                if h.get("remote") and isinstance(self.remote, ksigner.SignerKeys):
+                    try:
+                        ksigner.call("revoke", host=host)
+                    except ksigner.SignerError as e:
+                        self.siem.log("signer_sperre_fehlgeschlagen", host, src, "alarm", fehler=str(e))
+            done.append(host)
+        self.state.siem_recent = win
+        self.state.save()
+        return {"ok": True, "asset": asset, "revoked": done, "unknown": unknown}
+
     # ---- Verwaltung -------------------------------------------------------
 
     def admin(self, action, req, src):
@@ -741,8 +875,26 @@ class Server:
             raise Denied("admin_nur_lokal", "alarm")
         if action == "remote-add":
             return self.remote_add(req, src)
+        if action == "enroll-list":
+            return self.state.approvals
+        if action in ("enroll-approve", "enroll-reject"):
+            host = req["host"]
+            a = self.state.approvals.get(host)
+            if not a:
+                raise Denied("kein_offenes_enrollment")
+            if action == "enroll-reject":
+                del self.state.approvals[host]
+            else:
+                fp = str(req.get("ek_sha256", "")).lower()
+                if not fp or not secrets.compare_digest(fp, a["ek_sha256"]):
+                    raise Denied("ek_fingerabdruck_falsch", "alarm")
+                a["approved"] = True
+                a["approved_ts"] = int(time.time())
+            self.state.save_approvals()
+            self.siem.log("admin_" + action.replace("-", "_"), host, src, "warn")
+            return {"ok": True}
         if action == "hosts":
-            return {k: {kk: v[kk] for kk in ("revoked", "rebaseline", "last", "expires_ts",
+            return {k: {kk: v[kk] for kk in ("revoked", "auto_revoked", "siem_revoked", "rebaseline", "last", "expires_ts",
                                                "cert_serial", "pcr_digest", "sig_hist")
                         if kk in v}
                     for k, v in self.state.hosts.items()}
@@ -753,7 +905,11 @@ class Server:
         if action == "revoke":
             h["revoked"] = True
         elif action == "unrevoke":
+            if h.get("auto_revoked") and not req.get("force"):
+                raise Denied("auto_sperre_nur_neuaufnahme", "warn")
             h["revoked"] = False
+            h.pop("auto_revoked", None)
+            h.pop("siem_revoked", None)
         elif action == "rebaseline":
             h["rebaseline"] = True
         elif action == "sigreset":
@@ -768,8 +924,51 @@ class Server:
             raise Denied("unbekannte_aktion")
         self.state.save()
         self.siem.log(f"admin_{action}", host, src, "warn")
+        if h.get("remote") and isinstance(self.remote, ksigner.SignerKeys):
+            # Sperren nimmt der Signer vom Server an; Aufheben, Vergessen und Zurücksetzen nur vom Admin
+            # (root bzw. KEYLEASH_REMOTESIGN_ADMIN_USER). Im Betrieb erledigt das keyleash-admin direkt.
+            try:
+                if action in ("revoke", "unrevoke", "forget", "sigreset"):
+                    ksigner.call(action, host=host)
+            except ksigner.SignerError as e:
+                if action == "revoke":
+                    self.siem.log("signer_sperre_fehlgeschlagen", host, src, "alarm", fehler=str(e))
+                else:
+                    self.siem.log("signer_nur_admin", host, src, "info", aktion=action, hinweis=str(e))
         hook = self.run_hook(action, host, src) if action in ("revoke", "unrevoke") else None
         return {"ok": True, "hook": hook} if hook else {"ok": True}
+
+    # Anzeichen dafür, dass mehrere Instanzen dieselbe Identität nutzen (z. B. geklonte VMs samt vTPM)
+    CLONE_SIGNS = ("tpm_zaehler_ruecklaeufig", "tpm_uhr_ruecksprung", "anfrage_zu_haeufig_parallel")
+
+    def auto_revoke_check(self, host, reason, src):
+        """Automatische Sperre bei wiederholten Klon-Anzeichen (KEYLEASH_AUTO_REVOKE=1).
+
+        Jede einzelne Anfrage mit Widerspruch wird ohnehin abgewiesen. Häufen sich die Widersprüche
+        für einen Host im Zeitfenster, sperrt der Server die Identität selbst – damit sind alle
+        Instanzen auf einmal draußen, ohne dass jemand ein SIEM beobachten muss. Aufheben lässt sich
+        das nur über eine Neuaufnahme (forget + enroll), nicht über unrevoke: Welche der Kopien die
+        echte Maschine ist, kann der Server nicht wissen.
+        """
+        if not self.args.auto_revoke or reason not in self.CLONE_SIGNS:
+            return None
+        with LOCK:
+            h = self.state.hosts.get(host)
+            if not h or h.get("revoked"):
+                return None
+            now = time.time()
+            hits = [t for t in h.get("clone_hits", []) if now - t < self.args.auto_revoke_window] + [now]
+            h["clone_hits"] = hits
+            if len(hits) < self.args.auto_revoke_count:
+                self.state.save()
+                return None
+            h["revoked"] = True
+            h["auto_revoked"] = {"ts": int(now), "grund": reason, "anzahl": len(hits)}
+            h["clone_hits"] = []
+            self.state.save()
+            self.siem.log("auto_gesperrt", host, src, "alarm", grund=reason, anzahl=len(hits),
+                          fenster_s=int(self.args.auto_revoke_window))
+        return self.run_hook("revoke", host, src)
 
     def run_hook(self, action, host, src):
         """Sperr-Hook: Gegenstellen sofort informieren (z. B. Datenbankkonto sperren, Sitzungen beenden).
@@ -815,7 +1014,8 @@ def make_handler(srv: Server):
               "/ticket/nonce": srv.nonce, "/ticket": srv.ticket,
               "/enroll/purpose": srv.enroll_purpose,
               "/cert/nonce": srv.cert_nonce, "/cert/short": srv.short_cert,
-              "/remote/nonce": srv.remote_nonce, "/remote/sign": srv.remote_sign}
+              "/remote/nonce": srv.remote_nonce, "/remote/sign": srv.remote_sign,
+              "/siem/revoke": srv.siem_revoke}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -852,7 +1052,7 @@ def make_handler(srv: Server):
                 req = json.loads(self.rfile.read(n) or b"{}")
             except Exception:
                 return self.reply(400, {"error": code("ungueltiges_json")})
-            host = req.get("host")
+            host = req.get("host") or (req.get("asset") and f"asset:{req.get('asset')}")
             try:
                 with LOCK:
                     if self.path.startswith("/admin/"):
@@ -863,8 +1063,14 @@ def make_handler(srv: Server):
                     return self.reply(200, fn(req, src))
             except Denied as d:
                 ev = "ticket_verweigert" if self.path == "/ticket" else "anfrage_verweigert"
-                srv.siem.log(ev, host, src, d.severity, grund=d.reason, pfad=self.path, **d.details)
-                self.reply(403, {"error": code(d.reason)})
+                if d.reason != "enroll_freigabe_ausstehend":   # schon als eigenes Ereignis protokolliert
+                    srv.siem.log(ev, host, src, d.severity, grund=d.reason, pfad=self.path, **d.details)
+                if req.get("host"):
+                    srv.auto_revoke_check(req["host"], d.reason, src)
+                body = {"error": code(d.reason)}
+                if "ek_sha256" in d.details:
+                    body["ek_sha256"] = d.details["ek_sha256"]
+                self.reply(403, body)
             except (KeyError, ValueError) as e:
                 srv.siem.log("anfrage_fehlerhaft", host, src, "warn", fehler=str(e), pfad=self.path)
                 self.reply(400, {"error": T(f"fehlerhaft: {e}", f"malformed: {e}")})
@@ -904,6 +1110,19 @@ def main():
     ap.add_argument("--window", default=cfg("KEYLEASH_WINDOW", "00:00-24:00"),
                     help=T("Betriebsfenster, z. B. 06:00-22:00", "operating window, e.g. 06:00-22:00"))
     ap.add_argument("--enroll-token", default=cfg("KEYLEASH_ENROLL_TOKEN", "lab-enroll"))
+    ap.add_argument("--enroll-approval", action="store_true", default=cfg("KEYLEASH_ENROLL_APPROVAL") == "1",
+                    help=T("neue Maschinen erst nach Freigabe aufnehmen (keyleash-admin enroll-approve)",
+                           "admit new machines only after approval (keyleash-admin enroll-approve)"))
+    ap.add_argument("--auto-revoke", action="store_true", default=cfg("KEYLEASH_AUTO_REVOKE") == "1",
+                    help=T("Host bei wiederholten Klon-Anzeichen (Rücksprung, Parallelität) automatisch sperren",
+                           "revoke a host automatically on repeated clone signs (rollback, parallel use)"))
+    ap.add_argument("--auto-revoke-count", type=int, default=int(cfg("KEYLEASH_AUTO_REVOKE_COUNT", "3")),
+                    help=T("so viele Anzeichen im Fenster lösen die Sperre aus", "this many signs within the window trigger it"))
+    ap.add_argument("--auto-revoke-window", type=float, default=float(cfg("KEYLEASH_AUTO_REVOKE_WINDOW", "300")),
+                    help=T("Zeitfenster in Sekunden", "time window in seconds"))
+    ap.add_argument("--tls-cert", default=cfg("KEYLEASH_TLS_CERT", ""),
+                    help=T("TLS-Zertifikat des Servers (PEM); leer = HTTP (nur Lab)", "server TLS certificate (PEM); empty = HTTP (lab only)"))
+    ap.add_argument("--tls-key", default=cfg("KEYLEASH_TLS_KEY", ""))
     ap.add_argument("--syslog", action="store_true", default=cfg("KEYLEASH_SYSLOG") == "1")
     ap.add_argument("--approval", default=cfg("KEYLEASH_APPROVAL", "release=state/approver/release_pub.pem"),
                     help=T("Zwecke mit Freigabepflicht: zweck=pfad/zum/oeffentlichen_schluessel.pem,…", "purposes requiring approval: purpose=path/to/public_key.pem,…"))
@@ -928,9 +1147,16 @@ def main():
     threading.Thread(target=srv.watchdog, daemon=True).start()
     host, port = args.listen.rsplit(":", 1)
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(srv))
-    print(T(f"keyleash Autorisierungsserver auf http://{args.listen}  "
+    scheme = "http"
+    if args.tls_cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(args.tls_cert, args.tls_key or None)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+    print(T(f"keyleash Autorisierungsserver auf {scheme}://{args.listen}  "
             f"(TTL {args.ttl}s, Neustarts/Ticket {args.max_resets}, PCR {args.pcrs})",
-            f"keyleash authorisation server on http://{args.listen}  "
+            f"keyleash authorisation server on {scheme}://{args.listen}  "
             f"(TTL {args.ttl}s, reboots/ticket {args.max_resets}, PCR {args.pcrs})"), flush=True)
     print(T("Authz-Schlüsselname: ", "authz key name: ") + srv.authz_name.hex(), flush=True)
     print(T("SIEM-Log: ", "SIEM log: ") + srv.siem.path, flush=True)

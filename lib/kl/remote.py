@@ -66,6 +66,8 @@ class RemoteKeys:
             except keystore.NetHSMError:
                 pass
             hsm.call("POST", "/keys/generate", {"mechanisms": ["ECDSA_Signature"], "type": "EC_P256", "id": kid})
+            # Nur der Operator des Signaturdienstes darf ihn benutzen (nethsm-setup.py rbac)
+            hsm.call("PUT", f"/keys/{kid}/restrictions/tags/{keystore.TAG_REMOTE}")
         else:
             if not os.path.exists(self._file(kid)):
                 os.makedirs(self.dir, mode=0o700, exist_ok=True)
@@ -84,6 +86,13 @@ class RemoteKeys:
         if self.nethsm:
             return serialization.load_pem_public_key(self.hsm().call("GET", f"/keys/{kid}/public.pem", raw=True))
         return serialization.load_pem_private_key(open(self._file(kid), "rb").read(), None).public_key()
+
+    def sign_for(self, host, purpose, kid, nonce, digest_hex, client_sig) -> bytes:
+        """Im Serverprozess: der Server hat Anmeldung und Nonce schon geprüft."""
+        return self.sign(kid, bytes.fromhex(digest_hex))
+
+    def revoke(self, host):
+        return None
 
     def sign(self, kid: str, digest: bytes) -> bytes:
         """ECDSA P-256 über einen SHA-256-Hash; Ergebnis wird vor der Rückgabe geprüft."""

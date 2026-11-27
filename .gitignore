@@ -8,5 +8,7 @@ __pycache__/
 *.sicherung-*
 *.mp4
 res-*.log
+keyleash.env
 keyleash.env.neu
+keyleash.env.vor-*
 .DS_Store

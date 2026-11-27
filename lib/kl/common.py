@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import shlex
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -14,6 +15,11 @@ LAB_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 def load_env():
     """Liest keyleash.env (KEY=VALUE), ohne bereits gesetzte Variablen zu überschreiben."""
     path = os.environ.get("KEYLEASH_ENV", os.path.join(LAB_ROOT, "keyleash.env"))
+    default = os.path.join(LAB_ROOT, "tools", "keyleash.env.default")
+    if not os.path.exists(path) and "KEYLEASH_ENV" not in os.environ and os.path.exists(default) \
+            and not os.path.exists("/etc/keyleash/keyleash.env"):
+        import shutil   # Lab: eigene Einstellungen liegen nicht im Quellstand, beim ersten Start anlegen
+        shutil.copyfile(default, path)
     if not os.path.exists(path):
         return
     with open(path) as f:
@@ -61,12 +67,36 @@ def write(path, data, mode=0o600):
         f.write(data)
 
 
+_SSL = None
+
+
+def _ssl_context():
+    """TLS zum keyleash-Server: KEYLEASH_SERVER_CA = Zertifikat des Servers (Pinning) oder CA-Datei.
+
+    Ohne KEYLEASH_SERVER_CA gelten die Zertifikate des Systems. Der Lab-Server spricht HTTP;
+    dann wird kein Kontext gebraucht.
+    """
+    global _SSL
+    if _SSL is None:
+        ca = cfg("KEYLEASH_SERVER_CA")
+        _SSL = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
+        _SSL.minimum_version = ssl.TLSVersion.TLSv1_2
+    return _SSL
+
+
+def _open(req):
+    url = req.full_url if isinstance(req, urllib.request.Request) else req
+    if url.startswith("https://"):
+        return urllib.request.urlopen(req, timeout=15, context=_ssl_context())
+    return urllib.request.urlopen(req, timeout=15)
+
+
 def post(path, payload: dict):
     url = cfg("KEYLEASH_SERVER", "http://127.0.0.1:8740") + path
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _open(req) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         try:
@@ -79,7 +109,7 @@ def post(path, payload: dict):
 
 def get(path):
     url = cfg("KEYLEASH_SERVER", "http://127.0.0.1:8740") + path
-    with urllib.request.urlopen(url, timeout=15) as r:
+    with _open(url) as r:
         return json.loads(r.read())
 
 

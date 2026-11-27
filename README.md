@@ -50,7 +50,8 @@ nicht mehr: Der Server schickt nur noch Prüfsummen zum Signieren und prüft jed
 öffentlichen Schlüssel, bevor er sie verwendet.
 
 ```bash
-python3 tools/nethsm-setup.py import --url https://NETHSM:8443 [--insecure]   # Admin-Passwort wird abgefragt
+python3 tools/nethsm-setup.py pin    --url https://NETHSM:8443               # TLS-Zertifikat anheften (Fingerabdruck abgleichen)
+python3 tools/nethsm-setup.py import --url https://NETHSM:8443               # Admin-Passwort wird abgefragt
 tools/server.sh stop && tools/server.sh start
 python3 tools/nethsm-setup.py check
 ```
@@ -59,10 +60,22 @@ python3 tools/nethsm-setup.py check
 einen Benutzer mit der Rolle Operator an (darf signieren, nicht exportieren), speichert dessen Passwort in
 `state/server/nethsm.pass` (600), setzt `KEYLEASH_KEYSTORE=nethsm` und die übrigen `KEYLEASH_NETHSM_*`
 in `keyleash.env` und verschiebt die Schlüsseldateien nach `state/server/vor-nethsm/`. Diese danach
-offline sichern oder mit `shred -u` löschen. `--insecure` nur für ein Test-NetHSM mit selbstsigniertem
-Zertifikat; sonst `KEYLEASH_NETHSM_CA` auf dessen Zertifikat setzen. Getestet gegen die öffentliche
+offline sichern oder mit `shred -u` löschen. `pin` holt das TLS-Zertifikat des NetHSM, zeigt den
+SHA-256-Fingerabdruck und speichert es nach dem Abgleich als `KEYLEASH_NETHSM_CA` (`--fingerprint` prüft
+automatisch). Ab dann gilt genau dieses Zertifikat; ein Angreifer im Netz zwischen Server und NetHSM wird
+abgewiesen, statt das Operator-Passwort mitzulesen. `--insecure` schaltet die Prüfung ab und ist nur für
+den allerersten Kontakt mit einem Test-Container gedacht; Server und `check` warnen, solange es gesetzt ist. Getestet gegen die öffentliche
 NetHSM-Demo von Nitrokey (Import, Tickets, Zertifikate für Zweckschlüssel, Demos 20 und 67).
 Für ein frisches Test-NetHSM im Container: `python3 tools/nethsm-setup.py provision --url … --insecure`.
+
+**Rollen im NetHSM.** `import` legt nicht mehr einen gemeinsamen Operator an, sondern zwei, jeweils mit eigenem
+Tag: `klcore` darf nur Ticket- und CA-Schlüssel benutzen, `klremote` nur die Zweckschlüssel des
+Signaturdienstes (`kr…`). Geht ein Passwort verloren, ist nur dieser Teil betroffen. Eine bestehende
+Einrichtung mit dem alten Operator `keyleash` stellt `nethsm-setup.py rbac` um; mit `--remove-old` wird der
+alte Operator gelöscht, sobald die Prüfung bestanden ist. `rbac` und `check` prüfen auch die Gegenrichtung,
+also dass `klcore` die Zweckschlüssel **nicht** benutzen kann und umgekehrt. Setzt die Firmware die Tags
+nicht durch, melden sie das und löschen nichts. Die Rollentrennung ist gegen ein nachgebautes NetHSM
+getestet, noch nicht gegen ein echtes Gerät.
 
 ## Demo: geschützte Anwendung auf einer VM (labbox-1)
 
@@ -179,6 +192,23 @@ bindung, Grenze und Sperre begrenzen den Schaden, verhindern aber nicht, dass ei
 dahin signieren lässt. Mit `KEYLEASH_KEYSTORE=nethsm` legt `remote-setup.py` die Schlüssel im NetHSM an
 (Administrator-Passwort wird abgefragt), sonst als Datei unter `state/server/remote/` (nur Lab).
 
+**Signaturdienst als eigener Prozess** (`KEYLEASH_REMOTESIGN_SOCKET`, im Betrieb Standard, im Lab abschaltbar).
+Dann benutzt nur `server/remote_signer.py` die Zweckschlüssel, unter eigenem Benutzer und mit dem NetHSM-Operator
+`klremote`. Der Autorisierungsserver hält nur Ticket- und CA-Schlüssel und reicht Anfragen über einen
+Unix-Socket weiter. Der Signer vertraut ihm nicht: Er prüft die Anmeldesignatur des Clients gegen sein
+eigenes Verzeichnis, verwirft wiederholte Nonces und zählt mit eigener Grenze. Wer anfragt, erkennt er am
+Kernel (`SO_PEERCRED`): Der Server darf signieren lassen und sperren, Eintragen und Entsperren darf nur root
+(`remote-setup.py`, `keyleash-admin`). Ein übernommener Autorisierungsserver bekommt damit keine einzige
+Signatur, ohne zusätzlich den Anmeldeschlüssel eines Clients zu haben. Wer root auf der Maschine hat, hat
+weiterhin beides; dagegen hilft nur, den Signer auf eine eigene Maschine zu legen.
+
+## Betrieb: bestehenden WordPress-Server umstellen (deploy/)
+
+Der Weg aus dem Lab in den Betrieb: ein eigener keyleash-Server mit HTTPS, Aufnahme nur nach Freigabe,
+syslog und verschlüsselter Sicherung (`deploy/server-install.sh`), und ein bestehender WordPress-Server, der
+sich danach nur noch per Kurzzeit-Zertifikat bei seiner Datenbank anmeldet (`deploy/wp-keyleash.sh`), mit
+Einführungsphase, Notzugang und Rückbau. Anleitung: `deploy/README.md`.
+
 ## Schnellstart
 
 ```bash
@@ -237,6 +267,7 @@ Der Server braucht selbst kein TPM: Er berechnet Policy-Digests in Python
 | `87-rdp.sh` | RDP nur über den Tunnel mit Kurzzeit-Zertifikat: anmelden, sperren, entsperren | Tunnel getrennt, Sitzung abgemeldet; nach `tools/rdpdemo.sh setup` |
 | `88-signaturdienst.sh` | Signaturdienst ohne TPM: Schlüssel im NetHSM, Server prüft, zählt, sperrt | gestohlener Anmeldeschlüssel, Wiederholung, fremder Zweck abgewiesen; Sperre sofort; Grenze 10 |
 | `90-haertung.sh` | Härtung Stufe 1 | nach `sudo harden/harden.sh` |
+| `92-siem-rueckkanal.sh` | SIEM-Rückkanal am Beispiel Check Point Gaia: SIEM erkennt den Angriff, keyleash sperrt | Wiederholung, fremder Schlüssel, nicht zugeordnetes Gerät abgewiesen; Freigeben nur durch den Admin |
 
 **Neustart-Grenze auf echter Hardware:** `demos/70-neustart.sh` sichert ein Ticket mit
 1 h Laufzeit. Nach jedem Reboot `demos/70-neustart.sh pruefen`. Nach `KEYLEASH_MAX_RESETS`+1
@@ -246,6 +277,43 @@ nicht erneuern lassen), sonst gibt es frische Tickets.
 Server-Verwaltung: `tools/server.sh hosts | revoke HOST | unrevoke HOST | rebaseline HOST | sigreset HOST | siem`.
 `rebaseline` nach einem legitimen Firmware-/Secure-Boot-Update: der nächste Quote wird neue Referenz.
 `sigreset` löscht die gelernte Signaturmenge eines Systems und gibt ein wegen Ausreißer gesperrtes System wieder frei.
+
+## SIEM-Rückkanal: das SIEM lässt sperren
+
+keyleash meldet alles an das SIEM. Der Rückkanal ist die Gegenrichtung: Erkennt das SIEM einen Angriff auf ein
+Gerät, sperrt keyleash die Identitäten, die zu diesem Gerät gehören – ohne das Gerät selbst abzuschalten.
+Beispiel Check Point Gaia (CVE-2026-123039): Über einen beschreibbaren Root-Socket bekommt ein lokaler
+Angreifer Root auf der Firewall. keyleash verhindert das nicht; das tun nur der Jumbo Hotfix oder das
+Abschalten von `dynamic_server`. Es nimmt dem Angreifer aber das Weiterziehen: Automatisierungskonten,
+Admin-Zugänge und Schlüssel, die an der Firewall hängen, sind gesperrt, die Firewall filtert weiter.
+
+- `POST /siem/revoke` kennt nur **sperren**. Freigeben bleibt beim Admin (`keyleash-admin unrevoke`).
+- Jede Anfrage ist mit Ed25519 signiert (`KEYLEASH_SIEM_PUB`), trägt Zeitstempel (`KEYLEASH_SIEM_SKEW`, 120 s)
+  und Einmalwert. Mitgeschnittene Anfragen sind wertlos.
+- Gesperrt wird nur, was in `KEYLEASH_SIEM_MAP` dem Gerät zugeordnet ist (`{"gw-01": ["fw-automation", …]}`),
+  höchstens `KEYLEASH_SIEM_MAX_PER_MIN` (10) Identitäten pro Minute. Optional nur von `KEYLEASH_SIEM_CIDRS`.
+  Ein übernommenes SIEM kann damit schlimmstenfalls zugeordnete Identitäten sperren, nie etwas freigeben.
+- Jede Anfrage, auch eine abgewiesene, landet als Ereignis im SIEM-Log.
+
+```bash
+python3 tools/siem-revoke.py keygen siem-key          # Schlüsselpaar für das SIEM; siem_pub.pem zum Server
+python3 tools/siem-revoke.py send --asset gw-01 --rule REGEL --reason TEXT --key siem-key/siem_key.pem
+python3 tools/siem-gaia-watch.py --asset gw-01 --key siem-key/siem_key.pem --follow /var/log/dynamicCli.log
+demos/92-siem-rueckkanal.sh                            # Vorführung mit simuliertem Gaia-Log
+```
+
+`siem-gaia-watch.py` bildet die drei Prüfungen aus dem Check-Point-Advisory nach (Befehl ohne Clish-Wrapper,
+`#return_value#`, typische Angriffsbefehle). Im Betrieb gehört diese Regel ins SIEM, das dann
+`siem-revoke.py send` als Aktion aufruft.
+
+## Geklonte Maschinen: automatische Sperre
+
+Kopien einer Maschine samt (virtuellem) TPM teilen eine Identität. Der Server hält pro Maschine eine
+Höchstmarke aus `resetCount` und TPM-Uhr; Kopien schreiben sie nicht gemeinsam fort und werden abgewiesen
+(`tpm_zaehler_ruecklaeufig`, `tpm_uhr_ruecksprung`, `anfrage_zu_haeufig_parallel`). Mit `KEYLEASH_AUTO_REVOKE=1`
+sperrt der Server die Identität nach `KEYLEASH_AUTO_REVOKE_COUNT` (3) solchen Widersprüchen in
+`KEYLEASH_AUTO_REVOKE_WINDOW` (300 s) selbst (`auto_gesperrt`). Aufheben nur über `forget` und Neuaufnahme;
+`unrevoke` wird abgelehnt, außer mit `force`. Im Lab ist das aus, weil Demo 60 Parallelität absichtlich auslöst.
 
 ## Signaturzählung
 
@@ -451,6 +519,14 @@ oder Rechnernamen. Läuft getrennt vom Lab (Zustand `state/reel/`, Server auf Po
     echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" | sudo tee /etc/apt/sources.list.d/charm.list
     sudo apt update && sudo apt install vhs ffmpeg ttyd
 
+## Entstehung und KI-Nutzung
+
+Idee, Konzept, Bedrohungsmodell und alle Tests auf Hardware stammen von Christian Scheller. Den Code des Labs
+und von `deploy/`, die Demos und große Teile der Dokumentation hat er zusammen mit einem KI-Assistenten
+(Claude von Anthropic) geschrieben und auf echter Hardware bzw. in Testumgebungen geprüft. Beiträge, die im
+Rahmen einer Förderung durch NLnet entstehen, schreiben Menschen selbst; KI wird dabei höchstens lesend
+eingesetzt, etwa zur Prüfung, und das wird im jeweiligen Commit offengelegt.
+
 ## Lizenz
 
 Copyright (c) 2026 Christian Scheller.
@@ -460,6 +536,6 @@ Version 3 oder (nach deiner Wahl) jeder späteren Version, weitergeben und verä
 Volltext in `LICENSE`). Die Software wird ohne jede Gewährleistung bereitgestellt.
 
 Wer eine **veränderte** Fassung als Netzwerkdienst betreibt, etwa den keyleash-Server, muss deren Nutzern
-den Quelltext der veränderten Fassung anbieten (AGPL, Abschnitt 13). Ausnahme: `webdemo/db.php` und
-`webdemo/db-error.php` stehen als WordPress-Drop-ins unter GPL-2.0-or-later. Fremdsoftware: `NOTICE`.
+den Quelltext der veränderten Fassung anbieten (AGPL, Abschnitt 13). Ausnahme: `webdemo/db.php`,
+`webdemo/db-error.php` und `deploy/wordpress/*.php` stehen als WordPress-Bausteine unter GPL-2.0-or-later. Fremdsoftware: `NOTICE`.
 Beiträge: `CONTRIBUTING.md`; Sicherheitslücken bitte vertraulich melden: `SECURITY.md`.

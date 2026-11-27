@@ -46,6 +46,7 @@ Script **file names** stay German. For orientation:
 | `87-rdp.sh` | RDP only through the keyleash tunnel |
 | `88-signaturdienst.sh` | signing service for systems without a TPM |
 | `90-haertung.sh` | hardening level 1 |
+| `92-siem-rueckkanal.sh` | SIEM back channel (Check Point Gaia example) |
 | `alle.sh` | run all demos |
 
 ## Single-file installer
@@ -78,7 +79,8 @@ issue arbitrary tickets and certificates. With a Nitrokey NetHSM they no longer 
 server only sends digests for signing and verifies every response against the public key before using it.
 
 ```bash
-python3 tools/nethsm-setup.py import --url https://NETHSM:8443 [--insecure]   # asks for the admin passphrase
+python3 tools/nethsm-setup.py pin    --url https://NETHSM:8443               # pin the TLS certificate (compare the fingerprint)
+python3 tools/nethsm-setup.py import --url https://NETHSM:8443               # asks for the admin passphrase
 tools/server.sh stop && tools/server.sh start
 python3 tools/nethsm-setup.py check
 ```
@@ -86,10 +88,21 @@ python3 tools/nethsm-setup.py check
 `import` takes over the existing keys so that all enrolled machines stay valid. It creates a user with the
 Operator role (may sign, may not export), stores its passphrase in `state/server/nethsm.pass` (600), sets
 `KEYLEASH_KEYSTORE=nethsm` and the other `KEYLEASH_NETHSM_*` in `keyleash.env` and moves the key files to
-`state/server/vor-nethsm/`. Back them up offline or delete them with `shred -u`. Use `--insecure` only for a
-test NetHSM with a self-signed certificate; otherwise point `KEYLEASH_NETHSM_CA` to its certificate. Tested
+`state/server/vor-nethsm/`. Back them up offline or delete them with `shred -u`. `pin` fetches the NetHSM's TLS
+certificate, shows its SHA-256 fingerprint and, once confirmed, stores it as `KEYLEASH_NETHSM_CA`
+(`--fingerprint` checks automatically). From then on only that certificate is accepted; an attacker on the
+network between server and NetHSM is refused instead of reading the Operator passphrase. `--insecure` turns
+checking off and is meant only for first contact with a test container; server and `check` warn while it is set. Tested
 against Nitrokey's public NetHSM demo (import, tickets, certificates for purpose keys, demos 20 and 67).
 For a fresh test NetHSM in a container: `python3 tools/nethsm-setup.py provision --url … --insecure`.
+
+**Roles in the NetHSM.** `import` no longer creates one shared operator but two, each with its own tag:
+`klcore` may only use the ticket and CA keys, `klremote` only the signing service's purpose keys (`kr…`). If a
+passphrase is lost, only that part is affected. An existing setup with the old operator `keyleash` is
+converted with `nethsm-setup.py rbac`; `--remove-old` deletes the old operator once the verification has
+passed. `rbac` and `check` also verify the other direction, i.e. that `klcore` can **not** use the purpose keys
+and vice versa. If the firmware does not enforce the tags, they report it and delete nothing. The role
+separation has been tested against a simulated NetHSM, not yet against a real device.
 
 ## Demo: protected application on a VM (labbox-1)
 
@@ -202,6 +215,22 @@ and revocation contain the damage but do not stop an attacker *on* the VM from h
 With `KEYLEASH_KEYSTORE=nethsm`, `remote-setup.py` creates the keys in the NetHSM (asks for the administrator
 passphrase), otherwise as files under `state/server/remote/` (lab only).
 
+**Signing service as a separate process** (`KEYLEASH_REMOTESIGN_SOCKET`, default in production, optional in the lab).
+Only `server/remote_signer.py` then uses the purpose keys, under its own user and with the NetHSM operator `klremote`.
+The authorisation server holds only the ticket and CA keys and forwards requests over a Unix socket. The signer
+does not trust it: it checks the client's sign-in signature against its own registry, rejects repeated nonces
+and counts against its own limit. It identifies the caller through the kernel (`SO_PEERCRED`): the server may
+request signatures and revoke; only root may register and lift a revocation (`remote-setup.py`,
+`keyleash-admin`). A compromised authorisation server therefore gets no signature at all unless it also has a
+client's sign-in key. Root on the machine still has both; only moving the signer to its own machine helps there.
+
+## Production: converting an existing WordPress server (deploy/)
+
+The path from the lab to production: a dedicated keyleash server with HTTPS, enrolment only after approval,
+syslog and encrypted backups (`deploy/server-install.sh`), and an existing WordPress server that afterwards
+signs in to its database only with short-lived certificates (`deploy/wp-keyleash.sh`), with a rollout phase,
+emergency access and rollback. Guide: `deploy/README.md`.
+
 ## Quick start
 
 ```bash
@@ -253,6 +282,7 @@ The server needs no TPM itself: it computes policy digests in Python (`lib/kl/tp
 | `87-rdp.sh` | RDP only through the tunnel with a short-lived certificate: sign in, revoke, reinstate | tunnel cut, session logged off; after `tools/rdpdemo.sh setup` |
 | `88-signaturdienst.sh` | signing service without a TPM: key in the NetHSM, server checks, counts, revokes | stolen sign-in key, replay, foreign purpose refused; immediate revocation; limit 10 |
 | `90-haertung.sh` | hardening level 1 | after `sudo harden/harden.sh`, needs `/dev/tpmrm0` |
+| `92-siem-rueckkanal.sh` | SIEM back channel, Check Point Gaia example: the SIEM detects the attack, keyleash revokes | replay, foreign key, unmapped device refused; only the administrator can reinstate |
 
 **Reboot limit on real hardware:** `demos/70-neustart.sh` saves a ticket with a 1 h lifetime.
 After every reboot run `demos/70-neustart.sh check`. After `KEYLEASH_MAX_RESETS`+1 reboots the TPM
@@ -261,6 +291,43 @@ refuses. Keep the server stopped meanwhile, otherwise fresh tickets are issued.
 Server administration: `tools/server.sh hosts | revoke HOST | unrevoke HOST | rebaseline HOST | sigreset HOST | siem`.
 `rebaseline` after a legitimate firmware/Secure Boot update: the next quote becomes the new baseline.
 `sigreset` clears the learned signature volume of a host and releases a host blocked because of an outlier.
+
+## SIEM back channel: the SIEM has keyleash revoke
+
+keyleash reports everything to the SIEM. The back channel is the other direction: when the SIEM detects an
+attack on a device, keyleash revokes the identities that belong to it – without shutting the device down.
+Example Check Point Gaia (CVE-2026-123039): through a world-writable root socket a local attacker gets root on
+the firewall. keyleash does not prevent that; only the Jumbo Hotfix or disabling `dynamic_server` does. It
+stops the attacker from moving on: automation accounts, admin access and keys tied to the firewall are
+revoked, while the firewall keeps filtering.
+
+- `POST /siem/revoke` only **revokes**. Reinstating stays with the administrator (`keyleash-admin unrevoke`).
+- Every request is signed with Ed25519 (`KEYLEASH_SIEM_PUB`) and carries a timestamp (`KEYLEASH_SIEM_SKEW`,
+  120 s) and a nonce. Captured requests are worthless.
+- Only identities mapped to the device in `KEYLEASH_SIEM_MAP` (`{"gw-01": ["fw-automation", …]}`) are revoked,
+  at most `KEYLEASH_SIEM_MAX_PER_MIN` (10) per minute, optionally only from `KEYLEASH_SIEM_CIDRS`. A compromised
+  SIEM can at worst revoke mapped identities, never reinstate anything.
+- Every request, including refused ones, becomes an event in the SIEM log.
+
+```bash
+python3 tools/siem-revoke.py keygen siem-key          # key pair for the SIEM; siem_pub.pem goes to the server
+python3 tools/siem-revoke.py send --asset gw-01 --rule RULE --reason TEXT --key siem-key/siem_key.pem
+python3 tools/siem-gaia-watch.py --asset gw-01 --key siem-key/siem_key.pem --follow /var/log/dynamicCli.log
+demos/92-siem-rueckkanal.sh                            # demo with a simulated Gaia log
+```
+
+`siem-gaia-watch.py` mirrors the three checks from the Check Point advisory (command without the clish
+wrapper, `#return_value#`, typical attack commands). In production this rule belongs in the SIEM, which then
+calls `siem-revoke.py send` as its action.
+
+## Cloned machines: automatic revocation
+
+Copies of a machine including its (virtual) TPM share one identity. The server keeps a high-water mark of
+`resetCount` and TPM clock per machine; copies cannot advance it together and are refused
+(`tpm_counter_went_backwards`, `tpm_clock_rollback`, `too_frequent_parallel_instance`). With
+`KEYLEASH_AUTO_REVOKE=1` the server revokes the identity itself after `KEYLEASH_AUTO_REVOKE_COUNT` (3) such
+contradictions within `KEYLEASH_AUTO_REVOKE_WINDOW` (300 s) (`auto_revoked`). Lifting it requires `forget` and
+re-enrolment; `unrevoke` is refused unless forced. Off in the lab, because demo 60 triggers parallel use on purpose.
 
 ## Signature counting
 
@@ -508,8 +575,15 @@ Result of a research pass in October 2026 (report "Comparable solutions to keyle
 | `KEYLEASH_TRACE` | unset | `1` = print every tpm2-tools call |
 | `KEYLEASH_KEYSTORE` | `file` | `nethsm` = ticket and CA keys in a Nitrokey NetHSM |
 | `KEYLEASH_NETHSM_URL` / `_USER` / `_PASS_FILE` | – | NetHSM address, Operator user, passphrase file (set by `tools/nethsm-setup.py import`) |
-| `KEYLEASH_NETHSM_CA` / `_INSECURE` | – | CA file for the NetHSM's TLS certificate / `1` = no TLS check (lab only) |
+| `KEYLEASH_NETHSM_CA` / `_INSECURE` | – | pinned NetHSM certificate (set by `nethsm-setup.py pin`) / `1` = no TLS check (lab only, warns) |
 | `KEYLEASH_NETHSM_AUTHZ_KEY` / `_CA_KEY` | `keyleashauthz` / `keyleashca` | key IDs in the NetHSM |
+| `KEYLEASH_REMOTESIGN_SOCKET` | – | set = signing service runs as its own process (`server/remote_signer.py`) behind this Unix socket |
+| `KEYLEASH_REMOTESIGN_NETHSM_USER` / `_PASS_FILE` | – | lab: NetHSM operator of the signing service (`klremote`); production: in `signer.env` |
+| `KEYLEASH_REMOTESIGN_CLIENT_USER` / `_ADMIN_USER` | own user / root | who may request signatures and revoke / who may register and unrevoke |
+| `KEYLEASH_REMOTESIGN_LIMIT` / `_WINDOW` | `KEYLEASH_REMOTE_LIMIT` / `KEYLEASH_SIG_WINDOW` | the signer's own limit per host and purpose |
+| `KEYLEASH_SIEM_PUB` | – | Ed25519 public key(s) of the SIEM/SOAR, comma-separated; unset = back channel off |
+| `KEYLEASH_SIEM_MAP` | – | JSON `{device: [identity, …]}`: what the SIEM may revoke per device |
+| `KEYLEASH_SIEM_SKEW` / `_MAX_PER_MIN` / `_CIDRS` | `120` / `10` / – | timestamp tolerance, revocations per minute, allowed source networks |
 | `KEYLEASH_DATA_URL` | `http://127.0.0.1:8741` | data API for the dashboard demo |
 
 ### SIEM events
@@ -568,6 +642,14 @@ Install `vhs` (Linux Mint/Ubuntu):
     echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" | sudo tee /etc/apt/sources.list.d/charm.list
     sudo apt update && sudo apt install vhs ffmpeg ttyd
 
+## Origin and use of AI
+
+The idea, concept, threat model and all hardware tests come from Christian Scheller. He wrote the code of the
+lab and of `deploy/`, the demos and large parts of the documentation together with an AI assistant (Claude by
+Anthropic) and checked them on real hardware or in test environments. Contributions made under NLnet funding
+are written by people; AI is used read-only at most, for example for review, and this is disclosed in the
+respective commit.
+
 ## License
 
 Copyright (c) 2026 Christian Scheller.
@@ -577,6 +659,6 @@ Public License**, version 3 or (at your option) any later version (`AGPL-3.0-or-
 `LICENSE`). It comes without any warranty.
 
 If you run a **modified** version as a network service, for example the keyleash server, you must offer its
-users the source code of that modified version (AGPL, section 13). Exception: `webdemo/db.php` and
-`webdemo/db-error.php` are WordPress drop-ins under GPL-2.0-or-later. Third-party software: `NOTICE`.
+users the source code of that modified version (AGPL, section 13). Exception: `webdemo/db.php`,
+`webdemo/db-error.php` and `deploy/wordpress/*.php` are WordPress components under GPL-2.0-or-later. Third-party software: `NOTICE`.
 Contributions: `CONTRIBUTING.md`; please report vulnerabilities privately: `SECURITY.md`.

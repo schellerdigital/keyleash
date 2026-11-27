@@ -64,6 +64,14 @@ def enroll(args):
         r = post("/enroll/start", {"host": host, "token": cfg("KEYLEASH_ENROLL_TOKEN", "lab-enroll"),
                                    "ek_pub": b64e(read(w("ek.pub"))),
                                    "ak_pub": b64e(read(os.path.join(s, "ak.pub")))})
+        if "ek_sha256" in r:   # Server verlangt eine Freigabe durch die Administration
+            info(T("Aufnahme beantragt. Die Administration gibt sie frei mit:",
+                   "Enrolment requested. The administrators approve it with:"))
+            print(f"    keyleash-admin enroll-approve {host} {r['ek_sha256']}")
+            info(T("Fingerabdruck des Endorsement Keys dieser Maschine (zum Vergleich): ",
+                   "Endorsement key fingerprint of this machine (to compare): ") + r["ek_sha256"])
+            info(T("Danach enroll erneut aufrufen.", "Then run enroll again."))
+            sys.exit(3)
         if "error" in r:
             die(T("Server lehnt ab: ", "Server refuses: ") + r['error'])
 
@@ -365,7 +373,7 @@ def sign_with_approval(args):
 
 # ------------------------------------------------ Kurzzeit-Zertifikate --
 
-def shortcert_once(name, out_dir, lifetime, kind="x509"):
+def shortcert_once(name, out_dir, lifetime, kind="x509", group=None):
     """Frischer Software-Schlüssel + Zertifikat für wenige Minuten.
 
     Ergebnis unter OUT/current/{key,cert,ca}.pem; 'current' wird atomar
@@ -405,6 +413,10 @@ def shortcert_once(name, out_dir, lifetime, kind="x509"):
                              "machine_cert": read(os.path.join(s, "cert.pem"), "r")})
     if "cert" not in r:
         raise tpm.TpmError(T("Server verweigert: ", "server refuses: ") + str(r.get("error")))
+    gid = None
+    if group:   # Leserecht für genau eine Gruppe (z. B. www-data), sonst nur für den Agenten
+        import grp
+        gid = grp.getgrnam(group).gr_gid
     os.makedirs(out_dir, mode=0o700, exist_ok=True)
     gen = os.path.join(out_dir, "gen-" + time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(gen, mode=0o700, exist_ok=True)
@@ -419,6 +431,13 @@ def shortcert_once(name, out_dir, lifetime, kind="x509"):
               serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         write(os.path.join(gen, "cert.pem"), r["cert"], 0o644)
         write(os.path.join(gen, "ca.pem"), r["ca"], 0o644)
+    if gid is not None:
+        for d in (out_dir, gen):
+            os.chown(d, -1, gid)
+            os.chmod(d, 0o750)
+        for f in os.listdir(gen):
+            os.chown(os.path.join(gen, f), -1, gid)
+            os.chmod(os.path.join(gen, f), 0o640)
     tmp_link = os.path.join(out_dir, ".current.tmp")
     if os.path.lexists(tmp_link):
         os.unlink(tmp_link)
@@ -436,7 +455,7 @@ def shortcert(args):
     while True:
         stamp = time.strftime("%H:%M:%S")
         try:
-            life = shortcert_once(args.name, out, args.lifetime, "ssh" if args.ssh else "x509")
+            life = shortcert_once(args.name, out, args.lifetime, "ssh" if args.ssh else "x509", args.group)
             print(f"[{stamp}] " + T(f"Kurzzeit-Zertifikat '{args.name}' erneuert, gültig {life}s → {out}/current",
                                    f"short-lived certificate '{args.name}' renewed, valid {life}s → {out}/current"), flush=True)
             wait = max(10, life / 3)
@@ -448,6 +467,14 @@ def shortcert(args):
         if not args.loop:
             return
         time.sleep(wait)
+
+
+def ekfp(args):
+    """Fingerabdruck des Endorsement Keys (SHA-256 über TPM2B_PUBLIC), wie ihn der Server sieht."""
+    import hashlib
+    with tpm.Workdir() as w:
+        tpm.load_ek(w)
+        print(hashlib.sha256(read(w("ek.pub"))).hexdigest())
 
 
 # ------------------------------------------------------------------ status -
@@ -499,16 +526,20 @@ def main():
     rq = sub.add_parser("request"); rq.add_argument("file"); rq.add_argument("--purpose", required=True)
     rq.add_argument("-o", "--out", required=True)
     sub.add_parser("status")
+    sub.add_parser("ekfp")
     sc = sub.add_parser("shortcert"); sc.add_argument("name")
     sc.add_argument("--dir", help=T("Zielordner (Standard: state/agent/shortcert-NAME)", "target directory (default: state/agent/shortcert-NAME)"))
     sc.add_argument("--lifetime", type=int, default=int(cfg("KEYLEASH_SHORTCERT_LIFETIME", "300")))
     sc.add_argument("--ssh", action="store_true", help=T("SSH-Benutzerzertifikat statt X.509", "SSH user certificate instead of X.509"))
     sc.add_argument("--loop", action="store_true", help=T("laufend erneuern (alle Laufzeit/3)", "renew continuously (every lifetime/3)"))
+    sc.add_argument("--group", default=cfg("KEYLEASH_SHORTCERT_GROUP"),
+                    help=T("Gruppe, die Schlüssel und Zertifikat lesen darf (z. B. die des Webservers)",
+                           "group allowed to read key and certificate (e.g. the web server's)"))
     args = ap.parse_args()
     try:
         {"enroll": enroll, "renew": lambda a: renew(a) or sys.exit(1), "loop": loop,
          "sign": sign, "status": status, "enroll-purpose": enroll_purpose,
-         "request": request, "shortcert": shortcert}[args.cmd](args)
+         "request": request, "shortcert": shortcert, "ekfp": ekfp}[args.cmd](args)
     except tpm.TpmError as e:
         die(str(e))
     except OSError as e:

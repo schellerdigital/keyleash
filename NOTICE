@@ -2,8 +2,9 @@ keyleash
 Copyright (c) 2026 Christian Scheller
 SPDX-License-Identifier: AGPL-3.0-or-later (Volltext / full text: LICENSE)
 
-Ausnahme / Exception: webdemo/db.php und webdemo/db-error.php sind WordPress-Drop-ins unter
-GPL-2.0-or-later. / webdemo/db.php and webdemo/db-error.php are WordPress drop-ins under GPL-2.0-or-later.
+Ausnahme / Exception: webdemo/db.php, webdemo/db-error.php und deploy/wordpress/*.php sind
+WordPress-Bausteine unter GPL-2.0-or-later. / webdemo/db.php, webdemo/db-error.php and
+deploy/wordpress/*.php are WordPress components under GPL-2.0-or-later.
 
 Projektseite / Project page: https://keyleash.de
 

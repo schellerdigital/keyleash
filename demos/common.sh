@@ -6,7 +6,7 @@ cd "$LAB"
 # keyleash.env laden; bereits gesetzte Variablen (z. B. KEYLEASH_TPM=swtpm ./demo) haben Vorrang
 while IFS='=' read -r k v; do
   [ -z "${!k+x}" ] && export "$k=$v"
-done < <(grep -E '^[A-Z_]+=' keyleash.env | sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//')
+done < <(source "$LAB/lib/i18n.sh"; grep -E '^[A-Z_]+=' keyleash.env | sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//')
 export KEYLEASH_TPM=${KEYLEASH_TPM:-hw}
 source "$LAB/lib/i18n.sh"
 if [ "$KEYLEASH_TPM" = swtpm ]; then
@@ -34,9 +34,9 @@ server_running() { curl -sf "$KEYLEASH_SERVER/authz" >/dev/null 2>&1; }
 ensure_server() {
   server_running && return
   note "$(t 'Starte Autorisierungsserver im Hintergrund' 'Starting the authorisation server in the background') (Log: state/server.log)"
-  nohup python3 "$LAB/server/authz_server.py" >> "$LAB/state/server.log" 2>&1 &
-  echo $! > "$LAB/state/server.pid"
-  for _ in $(seq 20); do server_running && return; sleep 0.3; done
+  # über server.sh: prüft das NetHSM vorher und startet bei Bedarf den Signaturdienst mit
+  "$LAB/tools/server.sh" start
+  server_running && return
   echo "${R}$(t 'Server startet nicht, siehe' 'Server does not start, see') state/server.log${N}"; exit 1
 }
 ensure_enrolled() {

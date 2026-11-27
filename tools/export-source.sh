@@ -6,6 +6,9 @@
 # persönlicher Pfad im Ergebnis auftaucht.
 # Clean source tree for sharing and for the installer: sources and docs only, no state, logs,
 # videos, upload archives or credentials. keyleash.env is replaced by tools/keyleash.env.default.
+# Das Archiv (Standard) enthält KEINE keyleash.env: Entpacken über ein bestehendes Lab lässt dessen
+# Einstellungen unberührt, ein frisches Lab legt sie beim ersten Start aus der Vorlage an.
+# Nur --tree (für build-installer.sh) legt sie bei; der Installer behält eine vorhandene.
 #
 #   bash tools/export-source.sh                 -> dist/keyleash-src-DATUM.tar.gz
 #   bash tools/export-source.sh --tree VERZ     nur den Baum nach VERZ/keyleash-lab schreiben (für build-installer.sh)
@@ -17,14 +20,14 @@ WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 T=$WORK/keyleash-lab; mkdir -p "$T"
 cd "$LAB"
 # Positivliste: nur diese Verzeichnisse und Dateien
-for d in agent demos harden labbox lib server tests tools verify webdemo; do
+for d in agent demos deploy harden labbox lib server tests tools verify webdemo; do
   [ -d "$d" ] && find "$d" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '*.bak' ! -name '*.sicherung-*' \
     -print0 | while IFS= read -r -d '' f; do mkdir -p "$T/$(dirname "$f")"; cp -p "$f" "$T/$f"; done
 done
 for f in README.md README.en.md DEMO-VM.en.md LICENSE NOTICE SECURITY.md CONTRIBUTING.md .gitignore setup.sh teardown.sh; do
   [ -f "$f" ] && cp -p "$f" "$T/$f"
 done
-cp -p tools/keyleash.env.default "$T/keyleash.env"
+[ $MODE = tree ] && cp -p tools/keyleash.env.default "$T/keyleash.env"
 # Prüfung: keine Schlüssel, keine Zugangsdaten, keine persönlichen Pfade
 hits=$( { grep -rnIE 'BEGIN [A-Z ]*PRIVATE KEY|ssh-(ed25519|rsa) AAAA|/home/[a-z][a-z0-9_-]*/|/Users/[A-Za-z]' "$T" \
             | grep -v '/tools/export-source.sh:';
