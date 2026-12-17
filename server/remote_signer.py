@@ -138,6 +138,7 @@ class Signer:
                 h = self.reg["hosts"].get(req["host"])
                 if h:
                     h["rsig"] = []
+                    h["rdec"] = []
                     self.save()
             self.log("zaehlung_zurueckgesetzt", req["host"])
             return {"ok": True}
@@ -177,6 +178,9 @@ class Signer:
             if not h:
                 return {"ok": True, "known": False}
             h["revoked"] = value
+            if not value:                       # unrevoke: Mengenfenster leeren, sonst sperrt die Grenze sofort wieder
+                h["rsig"] = []
+                h["rdec"] = []
             self.save()
         self.log("gesperrt" if value else "entsperrt", host, durch=role)
         return {"ok": True, "known": True}

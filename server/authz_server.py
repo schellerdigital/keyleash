@@ -1159,11 +1159,17 @@ class Server:
         if action == "revoke":
             h["revoked"] = True
         elif action == "unrevoke":
-            if h.get("auto_revoked") and not req.get("force"):
+            # Klon-Auto-Sperre: nur per Neuaufnahme zurücknehmbar (Server kann die echte Maschine nicht
+            # kennen). Mengen-/Missbrauchs-Auto-Sperre dagegen hebt der Admin nach Klärung per unrevoke auf.
+            ar = h.get("auto_revoked")
+            if ar and ar.get("grund") in self.CLONE_SIGNS and not req.get("force"):
                 raise Denied("auto_sperre_nur_neuaufnahme", "warn")
             h["revoked"] = False
             h.pop("auto_revoked", None)
             h.pop("siem_revoked", None)
+            # Mengenfenster und Trefferzähler leeren, sonst läuft der Host sofort wieder in die Grenze
+            for k in ("rdec", "rsig", "abuse_hits", "clone_hits"):
+                h.pop(k, None)
         elif action == "rebaseline":
             h["rebaseline"] = True
         elif action == "sigreset":
@@ -1208,32 +1214,46 @@ class Server:
         return {"ok": True, "hook": hook} if hook else {"ok": True}
 
     # Anzeichen dafür, dass mehrere Instanzen dieselbe Identität nutzen (z. B. geklonte VMs samt vTPM)
+    # Klon-Anzeichen: mehrere Instanzen nutzen dieselbe Identität. Rücknahme nur per Neuaufnahme (forget+enroll).
     CLONE_SIGNS = ("tpm_zaehler_ruecklaeufig", "tpm_uhr_ruecksprung", "anfrage_zu_haeufig_parallel")
+    # Missbrauch durch Menge: zu viele Spaltenschlüssel-Öffnungen oder Signaturen im Fenster (z. B. eine
+    # Injection, die zeichenweise ausliest). Rücknahme per unrevoke, sobald die Ursache geklärt ist.
+    ABUSE_SIGNS = ("remote_menge_ueberschritten", "signaturvolumen_auffaellig")
 
     def auto_revoke_check(self, host, reason, src):
-        """Automatische Sperre bei wiederholten Klon-Anzeichen (KEYLEASH_AUTO_REVOKE=1).
+        """Automatische Sperre, wenn sich dieselbe Beanstandung für einen Host häuft – ohne dass jemand
+        ein SIEM beobachten muss. Zwei Auslöser, je eigener Schalter und eigener Zähler:
 
-        Jede einzelne Anfrage mit Widerspruch wird ohnehin abgewiesen. Häufen sich die Widersprüche
-        für einen Host im Zeitfenster, sperrt der Server die Identität selbst – damit sind alle
-        Instanzen auf einmal draußen, ohne dass jemand ein SIEM beobachten muss. Aufheben lässt sich
-        das nur über eine Neuaufnahme (forget + enroll), nicht über unrevoke: Welche der Kopien die
-        echte Maschine ist, kann der Server nicht wissen.
+        - Klon-Anzeichen (KEYLEASH_AUTO_REVOKE=1): mehrere Instanzen mit derselben Identität. Welche die
+          echte Maschine ist, kann der Server nicht wissen; Rücknahme daher nur per Neuaufnahme.
+        - Menge/Missbrauch (KEYLEASH_AUTO_REVOKE_ABUSE=1): die weiche Grenze
+          (KEYLEASH_REMOTE_DECRYPT_LIMIT bzw. das Signaturvolumen) wird wiederholt überschritten. Das
+          blockt einzeln ohnehin; wiederholt sperrt der Server hart, sodass es nicht beim Fensterwechsel
+          von selbst weiterläuft. Rücknahme per unrevoke, wenn die Ursache geklärt ist.
+
+        Beides bewusst opt-in: eine falsche Mengen-Sperre würde einen echten Dienst abschalten; der
+        Schwellwert (KEYLEASH_REMOTE_DECRYPT_LIMIT) gehört über die legitime Spitze gesetzt.
         """
-        if not self.args.auto_revoke or reason not in self.CLONE_SIGNS:
-            return None
+        if reason in self.CLONE_SIGNS and self.args.auto_revoke:
+            return self._auto_revoke(host, reason, src, "clone_hits")
+        if reason in self.ABUSE_SIGNS and self.args.auto_revoke_abuse:
+            return self._auto_revoke(host, reason, src, "abuse_hits")
+        return None
+
+    def _auto_revoke(self, host, reason, src, key):
         with LOCK:
             h = self.state.hosts.get(host)
             if not h or h.get("revoked"):
                 return None
             now = time.time()
-            hits = [t for t in h.get("clone_hits", []) if now - t < self.args.auto_revoke_window] + [now]
-            h["clone_hits"] = hits
+            hits = [t for t in h.get(key, []) if now - t < self.args.auto_revoke_window] + [now]
+            h[key] = hits
             if len(hits) < self.args.auto_revoke_count:
                 self.state.save()
                 return None
             h["revoked"] = True
             h["auto_revoked"] = {"ts": int(now), "grund": reason, "anzahl": len(hits)}
-            h["clone_hits"] = []
+            h[key] = []
             self.state.save()
             self.siem.log("auto_gesperrt", host, src, "alarm", grund=reason, anzahl=len(hits),
                           fenster_s=int(self.args.auto_revoke_window))
@@ -1385,6 +1405,8 @@ def main():
     ap.add_argument("--enroll-approval", action="store_true", default=cfg("KEYLEASH_ENROLL_APPROVAL") == "1",
                     help=T("neue Maschinen erst nach Freigabe aufnehmen (keyleash-admin enroll-approve)",
                            "admit new machines only after approval (keyleash-admin enroll-approve)"))
+    ap.add_argument("--auto-revoke-abuse", action="store_true", default=cfg("KEYLEASH_AUTO_REVOKE_ABUSE") == "1",
+                    help="bei wiederholter Mengen-/Volumen-Überschreitung hart sperren (Rücknahme per unrevoke)")
     ap.add_argument("--auto-revoke", action="store_true", default=cfg("KEYLEASH_AUTO_REVOKE") == "1",
                     help=T("Host bei wiederholten Klon-Anzeichen (Rücksprung, Parallelität) automatisch sperren",
                            "revoke a host automatically on repeated clone signs (rollback, parallel use)"))

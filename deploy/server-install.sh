@@ -123,6 +123,10 @@ KEYLEASH_SYSLOG_ADDR=$SYSLOG_ADDR
 KEYLEASH_AUTO_REVOKE=1
 KEYLEASH_AUTO_REVOKE_COUNT=3
 KEYLEASH_AUTO_REVOKE_WINDOW=300
+# Menge/Missbrauch: wiederholtes Überschreiten der weichen Grenze (REMOTE_DECRYPT_LIMIT bzw. Signaturvolumen)
+# sperrt die Identität hart (sonst läuft es beim Fensterwechsel weiter). Opt-in, da eine falsche Sperre einen
+# echten Dienst abschaltet; die weiche Grenze gehört über die legitime Spitze gesetzt. Rücknahme per unrevoke.
+#KEYLEASH_AUTO_REVOKE_ABUSE=1
 # Laufzeiten: Ticket 10 min, Kurzzeit-Zertifikate höchstens 10 min
 KEYLEASH_TTL=600
 KEYLEASH_SHORTCERT_MAX=600

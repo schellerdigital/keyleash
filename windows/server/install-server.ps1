@@ -158,6 +158,8 @@ KEYLEASH_ENROLL_APPROVAL=1
 KEYLEASH_AUTO_REVOKE=1
 KEYLEASH_AUTO_REVOKE_COUNT=3
 KEYLEASH_AUTO_REVOKE_WINDOW=300
+# Menge/Missbrauch (Opt-in): wiederholtes Überschreiten der weichen Grenze sperrt hart; Rücknahme per unrevoke
+#KEYLEASH_AUTO_REVOKE_ABUSE=1
 KEYLEASH_TTL=600
 KEYLEASH_SHORTCERT_MAX=600
 # Always Encrypted auf Rechnern ohne TPM: Öffnen eines Spaltenschlüssels je System und Stunde
