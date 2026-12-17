@@ -45,7 +45,7 @@ install -m 755 proxmox/keyleash-zfs-unlock /usr/local/sbin/keyleash-zfs-unlock
 install -m 644 proxmox/keyleash-zfs-unlock.service /etc/systemd/system/
 
 # Schlüssel im TPM erzeugen; Notfallkopie EINMAL ausgeben (offline aufbewahren, dann hier löschen)
-keyleash-agent seal kl-vm --random 32 --print > /root/kl-vm.recovery
+(umask 077; keyleash-agent seal kl-vm --random 32 --print > /root/kl-vm.recovery)
 # Bereich anlegen – der Schlüssel geht direkt vom TPM an ZFS, nie über den Bildschirm
 keyleash-agent unseal kl-vm --fresh | zfs create -o encryption=aes-256-gcm -o keyformat=raw \
     -o keylocation=prompt rpool/kl-vm

@@ -378,6 +378,9 @@ def unseal(args):
     except OSError as e:
         print(T("  ✘ Server nicht erreichbar: ", "  ✘ server unreachable: ") + str(e), file=sys.stderr)
         sys.exit(4)
+    except tpm.TpmError as e:            # z. B. beim Ticket-Antrag (Quote): nie nach stdout
+        print("  ✘ " + str(e), file=sys.stderr)
+        sys.exit(1)
 
 
 def _unseal(args):

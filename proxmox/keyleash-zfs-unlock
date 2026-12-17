@@ -18,10 +18,12 @@ if [ "$ks" = available ]; then
   echo "$DS: Schlüssel bereits geladen / key already loaded"
 else
   i=0
+  zerr=$(mktemp -p /run keyleash-zfs.XXXXXX); trap 'rm -f "$zerr"' EXIT
   while :; do
-    keyleash-agent unseal "$NAME" --fresh | zfs load-key -L prompt "$DS"
+    keyleash-agent unseal "$NAME" --fresh | zfs load-key -L prompt "$DS" 2>"$zerr"
     rc=("${PIPESTATUS[@]}")
     [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] && break
+    [ "${rc[0]}" = 0 ] && cat "$zerr" >&2          # ZFS-Fehler nur zeigen, wenn keyleash den Schlüssel geliefert hat
     if [ "${rc[0]}" = 4 ] && [ $((i += 1)) -lt "$TRIES" ]; then sleep 10; continue; fi
     echo "$DS: gesperrt – keyleash gibt den Schlüssel nicht frei (unseal ${rc[0]}, zfs ${rc[1]}) / locked" >&2
     exit 1
