@@ -13,6 +13,10 @@ Befehle:
   status           TPM-Uhr, Neustart-Zähler, Restlaufzeit des Tickets
   shortcert NAME   Kurzzeit-Zertifikat für einen frischen Software-Schlüssel holen
                    (TPM signiert den Antrag nur mit gültigem Ticket); --loop erneuert laufend
+  seal NAME        Geheimnis (z. B. Plattenschlüssel) im TPM versiegeln, gebunden an das Ticket
+                   (--random N erzeugt es; --print gibt es EINMAL aus, für die Notfallkopie)
+  unseal NAME      Geheimnis ausgeben (nur mit gültigem Ticket; --fresh holt vorher ein neues)
+  sealed           versiegelte Geheimnisse auflisten
 """
 import argparse
 import json
@@ -162,8 +166,29 @@ def clear_counts(s, sent):
 
 # ------------------------------------------------------------------- renew -
 
+RENEW_REUSE_S = 10   # jünger: kein neuer Antrag (Server verlangt Abstand; Parallelanfragen gelten als Klon-Anzeichen)
+
+
 def renew(args, quiet=False):
+    """Ticket holen. Mehrere Aufrufer (Dienst mit loop, unseal --fresh, Hand) stimmen sich über eine
+    Dateisperre ab; ist das vorhandene Ticket jünger als RENEW_REUSE_S, gilt es als frisch."""
+    import fcntl
     s = sd()
+    with open(os.path.join(s, "renew.lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        tp = os.path.join(s, "ticket.json")
+        try:
+            t = json.load(open(tp))
+            if time.time() - t.get("received", 0) < RENEW_REUSE_S:
+                if not quiet:
+                    ok(T("Ticket ist frisch (eben erst geholt) – kein neuer Antrag", "ticket is fresh (just obtained) – no new request"))
+                return t
+        except (OSError, ValueError):
+            pass
+        return _renew(args, s, quiet)
+
+
+def _renew(args, s, quiet):
     meta = json.load(open(os.path.join(s, "agent.json")))
     n = post("/ticket/nonce", {"host": meta["host"]})
     with tpm.Workdir() as w:
@@ -282,6 +307,130 @@ def sign(args):
     except tpm.TpmError as e:
         die(str(e))
     ok(T("Signiert: ", "Signed: ") + args.out)
+
+
+# ------------------------------------------- versiegelte Geheimnisse --
+# Ein Geheimnis (bis 128 Byte, z. B. der Rohschlüssel eines verschlüsselten ZFS-Bereichs) liegt als
+# versiegeltes TPM-Objekt mit derselben Policy wie der Maschinenschlüssel: PolicyAuthorize(Server,
+# PolicyRef dieses Systems) + PolicyAuthValue. Entsiegeln geht also nur mit gültigem Ticket – nach
+# Ablauf, nach einem Neustart ohne neues Ticket oder nach einer Sperre am Server nicht mehr. Die Datei
+# auf der Platte ist ohne genau dieses TPM wertlos.
+
+SEALED_MAX = 128
+NAME_OK = __import__("re").compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+
+
+def sealed_dir():
+    d = os.path.join(sd(), "sealed")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def seal(args):
+    if not NAME_OK.match(args.name):
+        die(T("Name: Kleinbuchstaben, Ziffern, . _ - (bis 48 Zeichen)", "name: lower-case letters, digits, . _ - (up to 48 characters)"))
+    s, d = sd(), sealed_dir()
+    base = os.path.join(d, args.name)
+    if os.path.exists(base + ".priv") and not args.replace:
+        die(T(f"'{args.name}' gibt es schon (--replace überschreibt – der alte Inhalt ist dann verloren)",
+              f"'{args.name}' already exists (--replace overwrites – the old content is then lost)"))
+    if args.random:
+        if not 1 <= args.random <= SEALED_MAX:
+            die(f"--random 1…{SEALED_MAX}")
+        data = os.urandom(args.random)
+    else:
+        if sys.stdin.isatty():
+            die(T("Geheimnis über stdin übergeben oder --random N verwenden", "pass the secret on stdin or use --random N"))
+        data = sys.stdin.buffer.read(SEALED_MAX + 1)
+        if not 1 <= len(data) <= SEALED_MAX:
+            die(T(f"Geheimnis muss 1…{SEALED_MAX} Byte lang sein", f"secret must be 1…{SEALED_MAX} bytes long"))
+    if args.print and sys.stdout.isatty():
+        die(T("--print nur mit Umleitung in eine Datei (z. B. > /root/NAME.recovery)", "--print only when redirected to a file (e.g. > /root/NAME.recovery)"))
+    meta = json.load(open(os.path.join(s, "agent.json")))
+    auth = os.urandom(32).hex()
+    with tpm.Workdir() as w:
+        write(w("data"), data)
+        write(w("key.policy"), ts.key_policy(bytes.fromhex(meta["authz_name"]), ts.policy_ref_for(meta["host"])))
+        tpm.load_primary(w)
+        # bewusst OHNE userwithauth: Entsiegeln nur über die Policy (Ticket + Geheimnis)
+        tpm.run("tpm2_create", "-C", w("primary.ctx"), "-i", w("data"), "-a", "fixedtpm|fixedparent",
+                "-L", w("key.policy"), "-p", f"hex:{auth}", "-u", base + ".pub.new", "-r", base + ".priv.new")
+    write(base + ".auth", auth)
+    os.replace(base + ".pub.new", base + ".pub")
+    os.replace(base + ".priv.new", base + ".priv")
+    msg = T(f"'{args.name}' im TPM versiegelt ({len(data)} Byte); entsiegeln nur mit gültigem Ticket",
+            f"'{args.name}' sealed in the TPM ({len(data)} bytes); unsealing only with a valid ticket")
+    if args.print:
+        sys.stdout.buffer.write(data)
+        sys.stdout.flush()
+        print("  ✔ " + msg, file=sys.stderr)
+        print(T("  ! Notfallkopie ausgegeben – offline aufbewahren und vom Rechner löschen",
+                "  ! recovery copy written – keep it offline and delete it from this machine"), file=sys.stderr)
+    else:
+        ok(msg)
+
+
+def unseal(args):
+    """Exitcodes: 0 ok · 1 TPM/sonstiges · 2 Bildschirm · 3 Ticket verweigert · 4 Server nicht erreichbar.
+    Alle Meldungen gehen nach stderr – stdout trägt nur das Geheimnis (… | zfs load-key)."""
+    try:
+        _unseal(args)
+    except OSError as e:
+        print(T("  ✘ Server nicht erreichbar: ", "  ✘ server unreachable: ") + str(e), file=sys.stderr)
+        sys.exit(4)
+
+
+def _unseal(args):
+    s = sd()
+    base = os.path.join(sealed_dir(), args.name)
+    if not NAME_OK.match(args.name) or not os.path.exists(base + ".priv"):
+        print(T(f"  ✘ kein versiegeltes Geheimnis '{args.name}'", f"  ✘ no sealed secret '{args.name}'"), file=sys.stderr)
+        sys.exit(1)
+    if sys.stdout.isatty() and not args.out:
+        print(T("  ✘ Ausgabe nicht auf den Bildschirm: in ein Programm leiten (… | zfs load-key …) oder -o DATEI",
+                "  ✘ not to the screen: pipe it into a program (… | zfs load-key …) or use -o FILE"), file=sys.stderr)
+        sys.exit(2)
+    import contextlib
+    if args.fresh:
+        # Nicht mit einem älteren, noch gültigen Ticket entsiegeln: erst beim Server nachfragen.
+        # So greift eine Sperre sofort und nicht erst nach Ablauf des letzten Tickets.
+        with contextlib.redirect_stdout(sys.stderr):
+            if not renew(args, quiet=True):
+                sys.exit(3)
+    tp = os.path.join(s, "ticket.json")
+    if not os.path.exists(tp):
+        print(T("  ✘ kein Ticket vorhanden", "  ✘ no ticket available"), file=sys.stderr)
+        sys.exit(3)
+    t = json.load(open(tp))
+    auth = read(base + ".auth", "r").strip()
+    try:
+        with tpm.Workdir() as w, contextlib.redirect_stdout(sys.stderr):
+            tpm.load_primary(w)
+            tpm.run("tpm2_load", "-C", w("primary.ctx"), "-u", base + ".pub", "-r", base + ".priv", "-c", w("obj.ctx"))
+            sess = policy_session(w, s, t)
+            try:
+                pw, pin = tpm.session_auth(sess, auth)
+                data = tpm.run_bytes("tpm2_unseal", "-c", w("obj.ctx"), "-p", pw, stdin=pin)
+            finally:
+                tpm.flush(sess)
+    except tpm.TpmError as e:
+        print("  ✘ " + str(e), file=sys.stderr)
+        sys.exit(1)
+    count_signature(s, "unseal:" + args.name)      # geht mit der nächsten Erneuerung an den Server (SIEM)
+    if args.out:
+        write(args.out, data)
+    else:
+        sys.stdout.buffer.write(data)
+        sys.stdout.flush()
+
+
+def sealed(args):
+    d = sealed_dir()
+    names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".priv"))
+    for n in names:
+        print("  " + n)
+    if not names:
+        info(T("keine versiegelten Geheimnisse", "no sealed secrets"))
 
 
 # ------------------------------------------------- Zwecke mit Freigabe --
@@ -535,11 +684,21 @@ def main():
     sc.add_argument("--group", default=cfg("KEYLEASH_SHORTCERT_GROUP"),
                     help=T("Gruppe, die Schlüssel und Zertifikat lesen darf (z. B. die des Webservers)",
                            "group allowed to read key and certificate (e.g. the web server's)"))
+    se = sub.add_parser("seal"); se.add_argument("name")
+    se.add_argument("--random", type=int, metavar="N", help=T("N zufällige Byte erzeugen (ZFS raw: 32)", "generate N random bytes (ZFS raw: 32)"))
+    se.add_argument("--print", action="store_true", help=T("Geheimnis einmal ausgeben (Notfallkopie; nur mit Umleitung)", "write the secret once (recovery copy; only when redirected)"))
+    se.add_argument("--replace", action="store_true")
+    us = sub.add_parser("unseal"); us.add_argument("name")
+    us.add_argument("--fresh", action="store_true", help=T("vorher neues Ticket holen (Sperre greift sofort)", "get a new ticket first (revocation takes effect immediately)"))
+    us.add_argument("--ttl", type=int)
+    us.add_argument("-o", "--out")
+    sub.add_parser("sealed")
     args = ap.parse_args()
     try:
         {"enroll": enroll, "renew": lambda a: renew(a) or sys.exit(1), "loop": loop,
          "sign": sign, "status": status, "enroll-purpose": enroll_purpose,
-         "request": request, "shortcert": shortcert, "ekfp": ekfp}[args.cmd](args)
+         "request": request, "shortcert": shortcert, "ekfp": ekfp,
+         "seal": seal, "unseal": unseal, "sealed": sealed}[args.cmd](args)
     except tpm.TpmError as e:
         die(str(e))
     except OSError as e:

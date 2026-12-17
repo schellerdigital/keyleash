@@ -20,7 +20,7 @@ WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 T=$WORK/keyleash-lab; mkdir -p "$T"
 cd "$LAB"
 # Positivliste: nur diese Verzeichnisse und Dateien
-for d in agent demos deploy harden labbox lib server tests tools verify webdemo windows; do
+for d in agent demos deploy harden labbox lib server tests tools verify webdemo windows proxmox; do
   [ -d "$d" ] && find "$d" -type f ! -path '*/__pycache__/*' ! -path '*/bin/*' ! -path '*/obj/*' ! -path '*/wheelhouse/*' ! -name '*.pyc' ! -name '*.bak' ! -name '*.sicherung-*' \
     -print0 | while IFS= read -r -d '' f; do mkdir -p "$T/$(dirname "$f")"; cp -p "$f" "$T/$f"; done
 done

@@ -44,6 +44,17 @@ def run(*args, stdin: bytes = None, check=True, quiet=False) -> str:
     return p.stdout.decode(errors="replace")
 
 
+def run_bytes(*args, stdin: bytes = None) -> bytes:
+    """Wie run(), liefert aber die Ausgabe unverändert als Bytes (für tpm2_unseal ohne Zwischendatei)."""
+    env = dict(os.environ, TPM2TOOLS_TCTI=tcti())
+    p = subprocess.run(list(args), input=stdin, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        err = p.stderr.decode(errors="replace").strip().splitlines()
+        msg = next((l for l in reversed(err) if "tpm:" in l), "") or " | ".join(l.strip() for l in err[-4:] if l.strip())
+        raise TpmError(f"{args[0]} " + T("fehlgeschlagen", "failed") + f": {msg}")
+    return p.stdout
+
+
 _TOOLS_VER = None
 
 

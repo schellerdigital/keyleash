@@ -1,0 +1,15 @@
+[Unit]
+Description=keyleash: verschlüsselten ZFS-Bereich rpool/kl-vm entsperren
+After=network-online.target zfs-mount.service keyleash-agent.service
+Wants=network-online.target
+# vor dem Autostart der VMs; scheitert das Entsperren, starten nur die VMs auf kl-secure nicht
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/keyleash-zfs-unlock rpool/kl-vm kl-vm
+TimeoutStartSec=6min
+
+[Install]
+WantedBy=multi-user.target

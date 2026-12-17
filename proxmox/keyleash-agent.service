@@ -1,0 +1,23 @@
+[Unit]
+Description=keyleash Agent (Herzschlag / heartbeat)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=keyleash
+Group=keyleash
+Environment=KEYLEASH_ENV=/etc/keyleash/keyleash.env
+WorkingDirectory=/var/lib/keyleash
+ExecStart=/usr/bin/python3 /opt/keyleash/agent/agent.py loop
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/keyleash
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+
+[Install]
+WantedBy=multi-user.target

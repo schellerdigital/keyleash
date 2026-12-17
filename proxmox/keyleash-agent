@@ -1,0 +1,4 @@
+#!/bin/sh
+# keyleash-agent als Dienstkonto "keyleash" aufrufen (TPM über die Gruppe tss)
+cd /var/lib/keyleash
+exec runuser -u keyleash -- env KEYLEASH_ENV=/etc/keyleash/keyleash.env python3 /opt/keyleash/agent/agent.py "$@"

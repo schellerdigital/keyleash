@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Christian Scheller · keyleash · SPDX-License-Identifier: AGPL-3.0-or-later
+# Verschlüsselten ZFS-Bereich nur mit frischem keyleash-Ticket entsperren.
+# Unlock an encrypted ZFS dataset only with a fresh keyleash ticket.
+#
+#   keyleash-zfs-unlock DATASET NAME      z. B. rpool/kl-vm kl-vm
+#
+# Der Rohschlüssel (keyformat=raw) liegt versiegelt im TPM (keyleash-agent seal NAME). Entsiegelt wird
+# mit --fresh: Der Server auf dc1 muss jetzt zustimmen; ist das System gesperrt, gibt es keinen Schlüssel.
+# Server nicht erreichbar (z. B. Netz beim Start noch nicht da): bis zu KEYLEASH_UNLOCK_TRIES Versuche.
+# Ticket verweigert (Sperre, Boot-Zustand, …): sofort Abbruch – kein Wiederholen, kein Alarm-Sturm.
+set -uo pipefail
+DS=${1:?DATASET}; NAME=${2:?NAME}
+TRIES=${KEYLEASH_UNLOCK_TRIES:-30}
+
+ks=$(zfs get -H -o value keystatus "$DS") || exit 1
+if [ "$ks" = available ]; then
+  echo "$DS: Schlüssel bereits geladen / key already loaded"
+else
+  i=0
+  while :; do
+    keyleash-agent unseal "$NAME" --fresh | zfs load-key -L prompt "$DS"
+    rc=("${PIPESTATUS[@]}")
+    [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] && break
+    if [ "${rc[0]}" = 4 ] && [ $((i += 1)) -lt "$TRIES" ]; then sleep 10; continue; fi
+    echo "$DS: gesperrt – keyleash gibt den Schlüssel nicht frei (unseal ${rc[0]}, zfs ${rc[1]}) / locked" >&2
+    exit 1
+  done
+  echo "$DS: entsperrt / unlocked"
+fi
+# Unterbereiche einhängen (Container); VM-Disks (zvols) erscheinen mit dem Schlüssel von selbst
+zfs list -H -o name,canmount,mounted -r "$DS" | while read -r n c m; do
+  [ "$c" = on ] && [ "$m" = no ] && zfs mount "$n"
+done
+exit 0
