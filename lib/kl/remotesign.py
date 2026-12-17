@@ -63,11 +63,20 @@ class SignerKeys:
 
     def sign_for(self, host, purpose, kid, nonce, digest_hex, client_sig):
         from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import ec, utils
+        from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
         r = call("sign", self.path, host=host, purpose=purpose, nonce=nonce, digest=digest_hex, sig=client_sig)
         sig = b64d(r["signature"])
-        self.public(kid).verify(sig, bytes.fromhex(digest_hex), ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+        pub = self.public(kid)
+        if isinstance(pub, rsa.RSAPublicKey):
+            pub.verify(sig, bytes.fromhex(digest_hex), padding.PKCS1v15(), utils.Prehashed(hashes.SHA256()))
+        else:
+            pub.verify(sig, bytes.fromhex(digest_hex), ec.ECDSA(utils.Prehashed(hashes.SHA256())))
         return sig
+
+    def decrypt_for(self, host, purpose, kid, nonce, ciphertext, client_sig):
+        from kl.common import b64e
+        r = call("decrypt", self.path, host=host, purpose=purpose, nonce=nonce, ct=b64e(ciphertext), sig=client_sig)
+        return b64d(r["plaintext"])
 
     def revoke(self, host):
         return call("revoke", self.path, host=host)

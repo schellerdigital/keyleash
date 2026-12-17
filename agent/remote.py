@@ -4,6 +4,8 @@
 
   remote.py init --host NAME                   Anmeldeschlüssel (Ed25519) erzeugen, öffentlichen Teil ausgeben
   remote.py sign DATEI --purpose ZWECK -o SIG  Datei vom keyleash-Server signieren lassen
+  remote.py decrypt DATEI --purpose ae-… -o AUS  RSA-OAEP-Chiffrat vom Server öffnen lassen (Always Encrypted)
+  remote.py cert --purpose ZWECK               Zertifikat (öffentlicher Schlüssel) des Zwecks holen
             [--source IP]                      Absenderadresse (nur Demo: anderer Rechner)
             [--dir VERZ]                       anderes Client-Verzeichnis (z. B. gestohlene Kopie)
 
@@ -28,7 +30,7 @@ from cryptography.hazmat.primitives import serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import ed25519  # noqa: E402
 from kl.common import cfg, write  # noqa: E402
 from kl.i18n import T  # noqa: E402
-from kl.remote import request_message  # noqa: E402
+from kl.remote import decrypt_message, request_message  # noqa: E402
 
 DEFAULT_DIR = os.path.join(cfg("KEYLEASH_STATE", os.path.join(LAB, "state")), "remote-client")
 
@@ -79,6 +81,34 @@ def sign(a):
     return 0
 
 
+def decrypt(a):
+    host = open(os.path.join(a.dir, "host")).read().strip()
+    k = serialization.load_pem_private_key(open(os.path.join(a.dir, "client_key.pem"), "rb").read(), None)
+    ct = open(a.file, "rb").read()
+    st, d = post("/remote/nonce", {"host": host}, a.source)
+    if st != 200:
+        print(f"✘ {T('abgelehnt', 'refused')}: {d.get('error', st)}"); return 1
+    nonce = d["nonce"]
+    msg = decrypt_message(host, a.purpose, nonce, hashlib.sha256(ct).hexdigest())
+    st, d = post("/remote/decrypt", {"host": host, "purpose": a.purpose, "nonce": nonce,
+                                     "ct": base64.b64encode(ct).decode(),
+                                     "sig": base64.b64encode(k.sign(msg)).decode()}, a.source)
+    if st != 200:
+        print(f"✘ {T('abgelehnt', 'refused')}: {d.get('error', st)}"); return 1
+    write(a.o, base64.b64decode(d["plaintext"]), 0o600)
+    print(f"✔ {T('entschlüsselt', 'decrypted')}: {a.o} ({d['count']}/{d['limit']} {T('im Zeitfenster', 'in the time window')})")
+    return 0
+
+
+def cert(a):
+    host = open(os.path.join(a.dir, "host")).read().strip()
+    st, d = post("/remote/cert", {"host": host, "purpose": a.purpose}, a.source)
+    if st != 200:
+        print(f"✘ {d.get('error', st)}"); return 1
+    print(d["cert"], end="")
+    return 0
+
+
 def replay(a):
     """Nur Demo: eine aufgezeichnete Anfrage noch einmal senden."""
     st, d = post("/remote/sign", json.load(open(a.request)), a.source)
@@ -93,14 +123,17 @@ def main():
     s = sub.add_parser("sign"); s.add_argument("file"); s.add_argument("--purpose", required=True)
     s.add_argument("-o", required=True); s.add_argument("--save-request")
     r = sub.add_parser("replay"); r.add_argument("request")
-    for x in (i, s, r):
+    dc = sub.add_parser("decrypt"); dc.add_argument("file"); dc.add_argument("--purpose", required=True)
+    dc.add_argument("-o", required=True)
+    ce = sub.add_parser("cert"); ce.add_argument("--purpose", required=True)
+    for x in (i, s, r, dc, ce):
         x.add_argument("--dir", default=DEFAULT_DIR)
         x.add_argument("--source", default=None)
     a = ap.parse_args()
     if a.cmd == "init":
         init(a)
     else:
-        sys.exit(sign(a) if a.cmd == "sign" else replay(a))
+        sys.exit({"sign": sign, "replay": replay, "decrypt": decrypt, "cert": cert}[a.cmd](a))
 
 
 if __name__ == "__main__":

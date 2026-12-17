@@ -30,6 +30,6 @@ case "${1:-status}" in
   log)   tail -f state/server.log ;;
   siem)  tail -f state/server/siem.jsonl | python3 tools/siem-report.py --lines ;;
   hosts) curl -sf "$URL/admin/hosts" | python3 -m json.tool ;;
-  revoke|unrevoke|rebaseline|sigreset|forget) adm "$1" "$2" ;;
+  revoke|unrevoke|rebaseline|sigreset|mkaccept|forget) adm "$1" "$2" ;;
   *) [ "${KEYLEASH_LANG:0:2}" = en ] && sed -n 4p "$0" || sed -n 3p "$0" ;;
 esac

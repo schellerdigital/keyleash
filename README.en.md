@@ -47,6 +47,7 @@ Script **file names** stay German. For orientation:
 | `88-signaturdienst.sh` | signing service for systems without a TPM |
 | `90-haertung.sh` | hardening level 1 |
 | `92-siem-rueckkanal.sh` | SIEM back channel (Check Point Gaia example) |
+| `94-windows-machinekey.sh` | Windows agent with short-lived machine keys |
 | `alle.sh` | run all demos |
 
 ## Single-file installer
@@ -283,6 +284,7 @@ The server needs no TPM itself: it computes policy digests in Python (`lib/kl/tp
 | `88-signaturdienst.sh` | signing service without a TPM: key in the NetHSM, server checks, counts, revokes | stolen sign-in key, replay, foreign purpose refused; immediate revocation; limit 10 |
 | `90-haertung.sh` | hardening level 1 | after `sudo harden/harden.sh`, needs `/dev/tpmrm0` |
 | `92-siem-rueckkanal.sh` | SIEM back channel, Check Point Gaia example: the SIEM detects the attack, keyleash revokes | replay, foreign key, unmapped device refused; only the administrator can reinstate |
+| `94-windows-machinekey.sh` | Windows agent (C#) with short-lived machine keys for SharePoint/IIS, against swtpm | keys only with a ticket; after a SIEM revocation no new keys, no ticket |
 
 **Reboot limit on real hardware:** `demos/70-neustart.sh` saves a ticket with a 1 h lifetime.
 After every reboot run `demos/70-neustart.sh check`. After `KEYLEASH_MAX_RESETS`+1 reboots the TPM
@@ -291,6 +293,16 @@ refuses. Keep the server stopped meanwhile, otherwise fresh tickets are issued.
 Server administration: `tools/server.sh hosts | revoke HOST | unrevoke HOST | rebaseline HOST | sigreset HOST | siem`.
 `rebaseline` after a legitimate firmware/Secure Boot update: the next quote becomes the new baseline.
 `sigreset` clears the learned signature volume of a host and releases a host blocked because of an outlier.
+
+## Windows agent and SharePoint: short-lived machine keys
+
+The Windows agent (`windows/`, C# with Microsoft's TSS.MSR) does what the Linux agent does: keys in the TPM,
+usable only with a ticket. The first scenario is the ASP.NET machine keys of SharePoint and IIS, which were
+stolen in ToolShell and let attackers forge ViewState even after patching. With keyleash the server generates
+a farm's keys, rotates them on a schedule (`KEYLEASH_MK_FARMS`) and hands them only to farm servers whose TPM
+may currently sign. A SIEM revocation takes a compromised server out of the rotation. Tested on Linux against
+swtpm (`demos/94-windows-machinekey.sh`); Windows itself and the SharePoint mode are not yet tested. Details
+and limits: `windows/README.md`.
 
 ## SIEM back channel: the SIEM has keyleash revoke
 
@@ -581,6 +593,8 @@ Result of a research pass in October 2026 (report "Comparable solutions to keyle
 | `KEYLEASH_REMOTESIGN_NETHSM_USER` / `_PASS_FILE` | – | lab: NetHSM operator of the signing service (`klremote`); production: in `signer.env` |
 | `KEYLEASH_REMOTESIGN_CLIENT_USER` / `_ADMIN_USER` | own user / root | who may request signatures and revoke / who may register and unrevoke |
 | `KEYLEASH_REMOTESIGN_LIMIT` / `_WINDOW` | `KEYLEASH_REMOTE_LIMIT` / `KEYLEASH_SIG_WINDOW` | the signer's own limit per host and purpose |
+| `KEYLEASH_MK_STRICT` | – | `1` = refuse the ticket when a farm server reports a machine key keyleash did not issue (`keyleash-admin mkaccept HOST` lets one renewal through) |
+| `KEYLEASH_MK_FARMS` | – | JSON `{farm: {"hosts": [...], "rotate_s": 3600}}`: ASP.NET machine keys per farm, rotated, only for ticket holders |
 | `KEYLEASH_SIEM_PUB` | – | Ed25519 public key(s) of the SIEM/SOAR, comma-separated; unset = back channel off |
 | `KEYLEASH_SIEM_MAP` | – | JSON `{device: [identity, …]}`: what the SIEM may revoke per device |
 | `KEYLEASH_SIEM_SKEW` / `_MAX_PER_MIN` / `_CIDRS` | `120` / `10` / – | timestamp tolerance, revocations per minute, allowed source networks |

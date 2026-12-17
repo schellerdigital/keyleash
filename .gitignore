@@ -12,3 +12,5 @@ keyleash.env
 keyleash.env.neu
 keyleash.env.vor-*
 .DS_Store
+windows/agent/bin/
+windows/agent/obj/

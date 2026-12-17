@@ -126,10 +126,20 @@ KEYLEASH_AUTO_REVOKE_WINDOW=300
 # Laufzeiten: Ticket 10 min, Kurzzeit-Zertifikate höchstens 10 min
 KEYLEASH_TTL=600
 KEYLEASH_SHORTCERT_MAX=600
+# Kurzlebige ASP.NET-Machine-Keys für SharePoint/IIS-Farmen (Windows-Agent, windows/README.md)
+#KEYLEASH_MK_FARMS=$ETC/mk-farms.json
+# Fremder Machine Key in einer web.config: 1 = kein Ticket mehr (sonst nur Alarm)
+#KEYLEASH_MK_STRICT=1
 # SIEM-Rückkanal (optional): SIEM darf zugeordnete Identitäten sperren, nie freigeben
 #KEYLEASH_SIEM_PUB=$ETC/siem_pub.pem
 #KEYLEASH_SIEM_MAP=$ETC/siem-map.json
 #KEYLEASH_SIEM_CIDRS=
+# Always Encrypted auf Rechnern ohne TPM (windows/sqlae/README.md): Öffnen eines Spaltenschlüssels je System
+# und Stunde höchstens so oft (Treiber-Zwischenspeicher KEYLEASH_AE_CACHE_S auf dem Client entlastet)
+#KEYLEASH_REMOTE_DECRYPT_LIMIT=120
+# Code-Prüfung (Wächter, keyleash-admin code-register): Bericht höchstens so alt; 1 = bei Änderung sperren
+#KEYLEASH_CODE_MAX_AGE=60
+#KEYLEASH_CODE_STRICT=0
 # Keine Freigabepflicht für Signaturzwecke im Grundbetrieb
 KEYLEASH_APPROVAL=
 # NetHSM (empfohlen): python3 $OPT/tools/nethsm-setup.py pin --url https://NETHSM:8443, dann import --url …

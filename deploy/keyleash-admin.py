@@ -12,6 +12,11 @@ keyleash-admin: managing the keyleash server in production (on the server, as ro
   keyleash-admin forget HOST                    Maschine vergessen (danach neue Aufnahme nötig)
   keyleash-admin siem [-n 20]                   letzte SIEM-Ereignisse
   keyleash-admin signer                         Signaturdienst: Systeme, Sperren, Signaturen im Fenster
+  keyleash-admin mkaccept HOST                  nach Bereinigung: einmal Ticket trotz fremdem Machine Key
+  keyleash-admin code-register HOST DATEI       Wächter der Code-Prüfung eintragen (öffentlicher Schlüssel)
+  keyleash-admin codeaccept HOST                nach Update/Bereinigung: nächsten Code-Bericht als Freigabe übernehmen
+  keyleash-admin code-off HOST                  Code-Prüfung für HOST abschalten
+                                                (KEYLEASH_MK_STRICT=1), damit der Agent neue Schlüssel setzt
   (revoke/unrevoke/forget/sigreset wirken bei Systemen ohne TPM auch direkt im Signaturdienst;
    aufheben darf dort nur root, nicht der Server)
 
@@ -49,7 +54,8 @@ def ts(v):
 def main():
     ap = argparse.ArgumentParser(description=T("Verwaltung des keyleash-Servers", "keyleash server administration"))
     ap.add_argument("cmd", choices=["hosts", "enroll-list", "enroll-approve", "enroll-reject", "revoke", "unrevoke",
-                                    "forget", "rebaseline", "sigreset", "siem", "signer"])
+                                    "forget", "rebaseline", "sigreset", "mkaccept", "code-register", "codeaccept", "code-off",
+                                    "siem", "signer"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("-n", type=int, default=20)
     ap.add_argument("--force", action="store_true",
@@ -113,6 +119,11 @@ def main():
             sys.exit(T("Fingerabdruck fehlt: keyleash-admin enroll-approve HOST FINGERABDRUCK",
                        "fingerprint missing: keyleash-admin enroll-approve HOST FINGERPRINT"))
         payload["ek_sha256"] = a.args[1].lower()
+    if a.cmd == "code-register":
+        if len(a.args) < 2:
+            sys.exit(T("Datei fehlt: keyleash-admin code-register HOST watch_pub.pem",
+                       "file missing: keyleash-admin code-register HOST watch_pub.pem"))
+        payload["watch_pub"] = open(a.args[1], encoding="utf-8-sig").read()
     r = post("/admin/" + a.cmd, payload)
     if a.cmd in ("revoke", "unrevoke", "forget", "sigreset") and ksigner.socket_path() and (r.get("ok") or a.cmd == "revoke"):
         try:   # als root: Admin-Rolle im Signaturdienst

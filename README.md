@@ -268,6 +268,7 @@ Der Server braucht selbst kein TPM: Er berechnet Policy-Digests in Python
 | `88-signaturdienst.sh` | Signaturdienst ohne TPM: Schlüssel im NetHSM, Server prüft, zählt, sperrt | gestohlener Anmeldeschlüssel, Wiederholung, fremder Zweck abgewiesen; Sperre sofort; Grenze 10 |
 | `90-haertung.sh` | Härtung Stufe 1 | nach `sudo harden/harden.sh` |
 | `92-siem-rueckkanal.sh` | SIEM-Rückkanal am Beispiel Check Point Gaia: SIEM erkennt den Angriff, keyleash sperrt | Wiederholung, fremder Schlüssel, nicht zugeordnetes Gerät abgewiesen; Freigeben nur durch den Admin |
+| `94-windows-machinekey.sh` | Windows-Agent (C#) mit kurzlebigen Machine Keys für SharePoint/IIS, gegen swtpm | Schlüssel nur mit Ticket; nach SIEM-Sperre keine neuen Schlüssel, kein Ticket |
 
 **Neustart-Grenze auf echter Hardware:** `demos/70-neustart.sh` sichert ein Ticket mit
 1 h Laufzeit. Nach jedem Reboot `demos/70-neustart.sh pruefen`. Nach `KEYLEASH_MAX_RESETS`+1
@@ -277,6 +278,18 @@ nicht erneuern lassen), sonst gibt es frische Tickets.
 Server-Verwaltung: `tools/server.sh hosts | revoke HOST | unrevoke HOST | rebaseline HOST | sigreset HOST | siem`.
 `rebaseline` nach einem legitimen Firmware-/Secure-Boot-Update: der nächste Quote wird neue Referenz.
 `sigreset` löscht die gelernte Signaturmenge eines Systems und gibt ein wegen Ausreißer gesperrtes System wieder frei.
+
+## Windows-Agent und SharePoint: kurzlebige Machine Keys
+
+Der Windows-Agent (`windows/`, C# mit Microsofts TSS.MSR) macht dasselbe wie der Linux-Agent: Schlüssel im
+TPM, nutzbar nur mit Ticket. Erstes Szenario sind die ASP.NET-Machine-Keys von SharePoint und IIS, die bei
+ToolShell gestohlen wurden und Angreifern auch nach dem Patch gefälschten ViewState erlaubten. Mit keyleash
+erzeugt der Server die Schlüssel einer Farm, tauscht sie im Takt (`KEYLEASH_MK_FARMS`) und gibt sie nur an
+Farm-Server heraus, deren TPM gerade signieren darf. Eine SIEM-Sperre nimmt einen befallenen Server aus der
+Rotation. Außerdem meldet der Agent bei jeder Erneuerung die Fingerabdrücke der Schlüssel, die wirklich in
+der `web.config` stehen; ein untergeschobener eigener Schlüssel fällt so auf (`KEYLEASH_MK_STRICT=1`: kein
+Ticket mehr). Getestet unter Linux gegen swtpm (`demos/94-windows-machinekey.sh`); Windows selbst und der
+SharePoint-Modus sind noch nicht erprobt. Einzelheiten und Grenzen: `windows/README.md`.
 
 ## SIEM-Rückkanal: das SIEM lässt sperren
 

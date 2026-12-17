@@ -61,7 +61,7 @@ def read(path, mode="rb"):
 
 
 def write(path, data, mode=0o600):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)   # Windows: keine Zeilenend-Umsetzung
     fd = os.open(path, flags, mode)
     with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as f:
         f.write(data)

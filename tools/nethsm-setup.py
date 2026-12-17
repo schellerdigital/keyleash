@@ -165,7 +165,7 @@ def ensure_operator(hsm, user, tag, pf, owner=None):
             hsm.call("PUT", f"/users/{user}", {"realName": f"keyleash {tag}", "role": "Operator", "passphrase": pw})
         os.makedirs(os.path.dirname(pf), mode=0o700, exist_ok=True)
         write(pf, pw + "\n", 0o600)
-        if os.getuid() == 0:   # als root: Datei gehört dem Dienst, dem das Verzeichnis gehört
+        if hasattr(os, "getuid") and os.getuid() == 0:   # als root (Linux): Datei gehört dem Dienst, dem das Verzeichnis gehört
             import pwd
             if owner:
                 pw_ = pwd.getpwnam(owner); uid, gid = pw_.pw_uid, pw_.pw_gid

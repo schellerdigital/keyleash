@@ -42,9 +42,11 @@ from cryptography.x509.oid import NameOID  # noqa: E402
 
 from kl import tpmstruct as ts  # noqa: E402
 from kl import keystore  # noqa: E402
+from kl import credential as kcred  # noqa: E402
 from kl import remote as kremote  # noqa: E402
 from kl import remotesign as ksigner  # noqa: E402
 from kl import siemrevoke  # noqa: E402
+from kl import eventlog as keventlog  # noqa: E402
 from kl.common import LAB_ROOT, b64d, b64e, cfg, state_dir, write  # noqa: E402
 from kl.i18n import T, code, fields  # noqa: E402
 
@@ -123,6 +125,10 @@ class Siem:
     def __init__(self, path, use_syslog):
         self.path = path
         self.syslog = None
+        if use_syslog and os.name == "nt" and not cfg("KEYLEASH_SYSLOG_ADDR", ""):
+            print("! KEYLEASH_SYSLOG=1 unter Windows braucht KEYLEASH_SYSLOG_ADDR=HOST:PORT (kein lokales /dev/log); "
+                  "SIEM-Ereignisse stehen weiter in siem.jsonl", flush=True)
+            use_syslog = False
         if use_syslog:
             self.syslog = logging.getLogger("keyleash")
             self.syslog.setLevel(logging.INFO)
@@ -134,9 +140,16 @@ class Siem:
                 h = logging.handlers.SysLogHandler(address="/dev/log")
             h.setFormatter(logging.Formatter("keyleash: %(message)s"))
             self.syslog.addHandler(h)
+        # Windows: zusätzlich ins Ereignisprotokoll "keyleash" (Quelle keyleash-server)
+        self.eventlog = keventlog.EventLog(cfg("KEYLEASH_EVENTLOG", "1") != "0")
+        if self.eventlog.note:
+            print("! " + self.eventlog.note, flush=True)
+        elif self.eventlog.handle:
+            print(T("Ereignisprotokoll: ", "event log: ") + f"{keventlog.LOG} / {keventlog.SOURCE}", flush=True)
 
     def log(self, event, host=None, src=None, severity="info", **details):
         # Interne Codes sind deutsch; ausgegeben wird in KEYLEASH_LANG
+        internal, raw = event, details
         event, details = code(event), fields(details)
         rec = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds"),
                "event": event, "severity": severity, "host": host, "src_ip": src}
@@ -146,6 +159,10 @@ class Siem:
             f.write(line + "\n")
         if self.syslog:
             self.syslog.info(line)
+        if self.eventlog.handle:
+            head = f"{event} · host={host} · src={src}"
+            with LOCK:
+                self.eventlog.write(internal, severity, raw, head + "\r\n\r\n" + line)
         tag = {"alarm": "ALARM", "warn": "WARN "}.get(severity, "     ")
         print(f"[{tag}] {event:<22} host={host} {json.dumps(details, ensure_ascii=False)}",
               flush=True)
@@ -209,17 +226,12 @@ class Server:
         if ak.attrs & need != need or ak.has(ts.A_DECRYPT):
             raise Denied("ak_attribute_ungueltig", "alarm", attrs=hex(ak.attrs))
         secret = secrets.token_bytes(32)
-        d = state_dir("server", "tmp")
-        ekp, sp, cp = (os.path.join(d, f"{host}.{x}") for x in ("ek.pub", "secret", "cred"))
-        write(ekp, b64d(req["ek_pub"]))
-        write(sp, secret)
         # MakeCredential braucht kein TPM: das Geheimnis wird für den EK
-        # verschlüsselt und an den AK-Namen gebunden.
-        subprocess.run(["tpm2_makecredential", "-T", "none", "-u", ekp, "-s", sp,
-                        "-n", ak.name.hex(), "-o", cp], check=True, capture_output=True)
-        cred = open(cp, "rb").read()
-        for p in (ekp, sp, cp):
-            os.unlink(p)
+        # verschlüsselt und an den AK-Namen gebunden (in Python, läuft auch unter Windows).
+        try:
+            cred = kcred.make_credential(b64d(req["ek_pub"]), secret, ak.name)
+        except ValueError as e:
+            raise Denied("ek_ungueltig", "alarm", fehler=str(e))
         nonce = secrets.token_bytes(16)
         self.state.pending[host] = {"secret": secret, "ak_pub": req["ak_pub"],
                                     "nonce": nonce, "until": time.time() + 120}
@@ -519,6 +531,8 @@ class Server:
         # 1. Sperre
         if h["revoked"]:
             raise Denied("system_gesperrt", "warn", **ctx)
+        # 1b. Code der Anwendung unverändert (nur mit Wächter, siehe code_report)
+        self.code_gate(host, h)
         # 2. Netzsegment
         ip = ipaddress.ip_address(src)
         if self.cidrs and not any(ip in c for c in self.cidrs):
@@ -580,6 +594,8 @@ class Server:
 
         # 8. Signaturzählung: Menge und Zwecke seit der letzten Erneuerung
         sig_count, sig_purposes = self.check_signatures(host, h, req, src)
+        # 9. Machine Keys: stimmt, was in der web.config steht, mit dem überein, was keyleash ausgegeben hat?
+        self.check_mk_fingerprints(host, req, src, ctx)
 
         ttl = int(self.args.ttl)
         if req.get("ttl"):
@@ -714,6 +730,7 @@ class Server:
         n = self.state.remote_nonces.pop(req.get("nonce", ""), None)
         if not n or n[0] != host or n[1] < time.time():
             raise Denied("nonce_ungueltig_replay", "alarm")
+        self.code_gate(host, h)
         if len(digest_hex) != 64 or any(c not in "0123456789abcdef" for c in digest_hex):
             raise ValueError("digest")
         pub = serialization.load_pem_public_key(h["client_pub"].encode())
@@ -749,6 +766,141 @@ class Server:
                       grenze=self.args.remote_limit, schluessel=self.remote.where, dauer_ms=ms)
         return {"signature": b64e(sig), "cert": p["cert"], "count": used + 1, "limit": self.args.remote_limit}
 
+    def remote_decrypt(self, req, src):
+        """Spaltenschlüssel (Always Encrypted) im Auftrag eines Systems ohne TPM öffnen. Dieselben Prüfungen
+        wie beim Signieren; eigene Mengengrenze (KEYLEASH_REMOTE_DECRYPT_LIMIT je Zeitfenster)."""
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        host, purpose = req["host"], str(req["purpose"])
+        ct = b64d(req["ct"])
+        h = self.state.hosts.get(host)
+        if not h or not h.get("remote"):
+            raise Denied("kein_remote_system", "alarm")
+        if h["revoked"]:
+            raise Denied("system_gesperrt")
+        if h.get("ip") and src != h["ip"]:
+            raise Denied("remote_absender_falsch", "alarm", erwartet=h["ip"])
+        n = self.state.remote_nonces.pop(req.get("nonce", ""), None)
+        if not n or n[0] != host or n[1] < time.time():
+            raise Denied("nonce_ungueltig_replay", "alarm")
+        self.code_gate(host, h)
+        if not 0 < len(ct) <= 1024:
+            raise ValueError("ct")
+        pub = serialization.load_pem_public_key(h["client_pub"].encode())
+        if not isinstance(pub, ed25519.Ed25519PublicKey):
+            raise Denied("remote_anmeldung_falsch", "alarm")
+        try:
+            pub.verify(b64d(req["sig"]), kremote.decrypt_message(host, purpose, req["nonce"], hashlib.sha256(ct).hexdigest()))
+        except Exception:
+            raise Denied("remote_anmeldung_falsch", "alarm")
+        p = h["purposes"].get(purpose)
+        if not p or not kremote.is_decrypt_purpose(purpose):
+            raise Denied("remote_zweck_unbekannt", "alarm", zweck=purpose)
+        if not in_window(self.args.window):
+            raise Denied("ausserhalb_betriebsfenster", "alarm")
+        now = time.time()
+        win = [e for e in h.get("rdec", []) if e[0] > now - self.args.sig_window]
+        used = sum(1 for e in win if e[1] == purpose)
+        if used >= self.args.remote_decrypt_limit:
+            h["rdec"] = win
+            raise Denied("remote_menge_ueberschritten", "alarm", zweck=purpose, aktion="entschluesseln",
+                         grenze=self.args.remote_decrypt_limit, fenster_s=int(self.args.sig_window))
+        t0 = time.time()
+        try:
+            pt = self.remote.decrypt_for(host, purpose, p["kid"], req["nonce"], ct, req["sig"])
+        except Exception as e:
+            raise Denied("remote_entschluesseln_fehlgeschlagen", "alarm", fehler=str(e)[:200])
+        ms = int((time.time() - t0) * 1000)
+        win.append([now, purpose])
+        h["rdec"] = win
+        h["last"] = {"ts": now, "ip": src}
+        self.state.save()
+        self.siem.log("remote_entschluesselt", host, src, zweck=purpose, anzahl_fenster=used + 1,
+                      grenze=self.args.remote_decrypt_limit, schluessel=self.remote.where, dauer_ms=ms)
+        return {"plaintext": b64e(pt), "count": used + 1, "limit": self.args.remote_decrypt_limit}
+
+    def remote_cert(self, req, src):
+        """Zertifikat (öffentlicher Schlüssel) eines Zwecks – öffentlich, ohne Anmeldung."""
+        h = self.state.hosts.get(req["host"])
+        p = h and h.get("remote") and h["purposes"].get(str(req["purpose"]))
+        if not p:
+            raise Denied("remote_zweck_unbekannt")
+        return {"cert": p["cert"], "ca": self.ca_cert.public_bytes(serialization.Encoding.PEM).decode()}
+
+    # ---- Code-Prüfung: Schlüssel nur, solange der Code der Anwendung unverändert ist -------------
+    # Gegen Code-Injection (CWE-94) mit abgelegtem Code: Webshell (.aspx, .php), getauschte DLL, geändertes
+    # Skript. Ein Wächter-Prozess (keyleash-sqlae watch, im Betrieb als SYSTEM, eigener Schlüssel) meldet
+    # laufend die SHA-256-Liste der Code-Dateien. Weicht sie von der freigegebenen ab oder bleibt die Meldung
+    # aus, gibt es keine Tickets, Signaturen und Spaltenschlüssel mehr – und einen Alarm mit den Dateinamen.
+
+    def code_report(self, req, src):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        host = req["host"]
+        h = self.state.hosts.get(host)
+        c = h and h.get("code")
+        if not c or not c.get("watch_pub"):
+            raise Denied("code_waechter_unbekannt", "alarm")
+        manifest = str(req["manifest"])
+        if len(manifest) > 2_000_000:
+            raise ValueError("manifest")
+        cts = int(req["ts"])                      # Millisekunden (Unix)
+        if abs(time.time() * 1000 - cts) > self.args.code_skew * 1000 or cts <= c.get("last_cts", 0):
+            raise Denied("code_bericht_veraltet_replay", "alarm")
+        mhash = hashlib.sha256(manifest.encode()).hexdigest()
+        pub = serialization.load_pem_public_key(c["watch_pub"].encode())
+        if not isinstance(pub, ed25519.Ed25519PublicKey):
+            raise Denied("code_waechter_unbekannt", "alarm")
+        try:
+            pub.verify(b64d(req["sig"]), f"keyleash-code|{host}|{cts}|{mhash}".encode())
+        except Exception:
+            raise Denied("code_bericht_signatur_falsch", "alarm")
+        files = {}
+        for line in manifest.splitlines():
+            if line.strip():
+                digest, _, path = line.partition("  ")
+                files[path] = digest
+        c["last_cts"] = cts
+        # accept_next immer verbrauchen: sonst würde nach "erster Bericht ohne Freigabe" + codeaccept auch der
+        # ZWEITE Bericht noch übernommen – mit einer inzwischen abgelegten Webshell.
+        accept = c.pop("accept_next", False)
+        if c.get("baseline") is None or accept:
+            c["baseline"] = files
+            c["baseline_hash"] = mhash
+            self.siem.log("code_baseline_gesetzt", host, src, "warn", dateien=len(files))
+        ok = mhash == c["baseline_hash"]
+        if not ok and c.get("ok", True):          # Alarm einmal beim Wechsel, nicht bei jedem Bericht
+            b = c["baseline"]
+            neu = sorted(p for p in files if p not in b)
+            geaendert = sorted(p for p in files if p in b and files[p] != b[p])
+            entfernt = sorted(p for p in b if p not in files)
+            self.siem.log("code_veraendert", host, src, "alarm", neu=neu[:20], geaendert=geaendert[:20],
+                          entfernt=entfernt[:20])
+            if self.args.code_strict:
+                h["revoked"] = True
+                self.siem.log("code_gesperrt", host, src, "alarm")
+                if h.get("remote") and isinstance(self.remote, ksigner.SignerKeys):
+                    try:
+                        ksigner.call("revoke", host=host)
+                    except ksigner.SignerError as e:
+                        self.siem.log("signer_sperre_fehlgeschlagen", host, src, "alarm", fehler=str(e))
+        elif ok and not c.get("ok", True):
+            self.siem.log("code_wieder_unveraendert", host, src, "warn")
+        c["ok"] = ok
+        c["last_ts"] = time.time()
+        self.state.save()
+        return {"ok": True, "match": ok, "files": len(files)}
+
+    def code_gate(self, host, h):
+        """Für Systeme mit Wächter: nur mit frischem, unverändertem Code-Bericht."""
+        c = h.get("code")
+        if not c or not c.get("watch_pub"):
+            return
+        if c.get("baseline") is None:
+            raise Denied("code_ohne_freigabe", "warn")
+        if time.time() - c.get("last_ts", 0) > self.args.code_max_age:
+            raise Denied("code_bericht_fehlt", "alarm", alter_s=int(time.time() - c.get("last_ts", 0)))
+        if not c.get("ok"):
+            raise Denied("code_veraendert", "alarm")
+
     def remote_add(self, req, src):
         """Admin: System ohne TPM eintragen. Die Schlüssel legt tools/remote-setup.py vorher an."""
         from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -774,8 +926,8 @@ class Server:
                     .not_valid_before(now - dt.timedelta(minutes=5))
                     .not_valid_after(now + dt.timedelta(days=365))
                     .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-                    .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False),
-                                   critical=True)
+                    .add_extension(x509.KeyUsage(True, False, kremote.is_decrypt_purpose(purpose), False, False,
+                                                 False, False, False, False), critical=True)
                     .sign(self.ca, hashes.SHA256()))
             purposes[purpose] = {"kid": kid, "cert": cert.public_bytes(serialization.Encoding.PEM).decode()}
         old = self.state.hosts.get(host, {})
@@ -786,6 +938,108 @@ class Server:
         self.siem.log("remote_eingerichtet", host, src, "warn", zwecke=sorted(purposes), ip=req.get("ip"),
                       schluessel=self.remote.where)
         return {"ok": True, "purposes": purposes, "ca": self.ca_cert.public_bytes(serialization.Encoding.PEM).decode()}
+
+    # ---- Kurzlebige ASP.NET-Machine-Keys (SharePoint/IIS) ---------------------
+
+    def mk_farms(self):
+        """KEYLEASH_MK_FARMS: JSON {farm: {"hosts": [...], "rotate_s": 3600}}"""
+        p = cfg("KEYLEASH_MK_FARMS") or ""
+        if not p:
+            return {}
+        p = p if os.path.isabs(p) else os.path.join(LAB_ROOT, p)
+        return json.load(open(p)) if os.path.exists(p) else {}
+
+    @staticmethod
+    def mk_fingerprint(validation_key, decryption_key):
+        """Wie der Windows-Agent: SHA-256 über „VALIDATIONKEY|DECRYPTIONKEY“ (Großbuchstaben)."""
+        return hashlib.sha256(f"{validation_key.upper()}|{decryption_key.upper()}".encode()).hexdigest()
+
+    def check_mk_fingerprints(self, host, req, src, ctx):
+        """Der Agent meldet bei jeder Erneuerung die Fingerabdrücke der Machine Keys, die in seinen
+        web.config-Dateien stehen. Erlaubt sind nur die aktuell und die zuletzt ausgegebenen Schlüssel
+        seiner Farm. Alles andere heißt: jemand hat einen eigenen Schlüssel untergeschoben (damit ließe
+        sich ViewState fälschen, ohne etwas zu stehlen). Alarm; mit KEYLEASH_MK_STRICT=1 kein Ticket."""
+        fps = req.get("mk_fingerprints")
+        if not fps:
+            return
+        h = self.state.hosts[host]
+        if h.pop("mk_accept_next", False):
+            # Admin hat die Maschine bereinigt (keyleash-admin mkaccept HOST): einmal durchlassen,
+            # damit der Agent neue Schlüssel holen und setzen kann
+            self.siem.log("machine_key_einmal_akzeptiert", host, src, "warn", **ctx)
+            return
+        farm = next((f for f, v in self.mk_farms().items() if host in v.get("hosts", [])), None)
+        path = os.path.join(state_dir("server", "mk"), f"{farm}.json") if farm else None
+        cur = json.load(open(path)) if path and os.path.exists(path) else {}
+        ok = set()
+        for k in (cur, cur.get("previous") or {}):
+            if k.get("validation_key"):
+                ok.add(self.mk_fingerprint(k["validation_key"], k["decryption_key"]))
+        bad = {str(p): str(v) for p, v in fps.items() if str(v) not in ok}
+        if not bad:
+            return
+        self.siem.log("machine_key_fremd", host, src, "alarm", farm=farm, dateien=sorted(bad), **ctx)
+        if cfg("KEYLEASH_MK_STRICT") == "1":
+            raise Denied("machine_key_fremd", "alarm", farm=farm, dateien=sorted(bad), **ctx)
+
+    def mk_nonce(self, req, src):
+        if req["host"] not in self.state.hosts:
+            raise Denied("unbekanntes_system", "alarm")
+        n = secrets.token_bytes(16).hex()
+        now = time.time()
+        mk = self.state.__dict__.setdefault("mk_nonces", {})
+        for k in [k for k, v in mk.items() if v[1] < now]:
+            del mk[k]
+        mk[n] = (req["host"], now + 60)
+        return {"nonce": n}
+
+    def mk_fetch(self, req, src):
+        """Gibt die Machine Keys einer Farm nur an ein Mitglied heraus, dessen TPM gerade signieren darf.
+        Die Signatur über die Nonce entsteht im TPM nur mit gültigem Ticket; gesperrte Systeme sind draußen."""
+        host, farm = req["host"], str(req["farm"])
+        h = self.state.hosts.get(host)
+        if not h:
+            raise Denied("unbekanntes_system", "alarm")
+        n = self.state.__dict__.setdefault("mk_nonces", {}).pop(req.get("nonce", ""), None)
+        if not n or n[0] != host or n[1] < time.time():
+            raise Denied("nonce_ungueltig_replay", "alarm")
+        if h["revoked"]:
+            raise Denied("system_gesperrt", "warn")
+        f = self.mk_farms().get(farm)
+        if not f or host not in f.get("hosts", []):
+            raise Denied("mk_farm_unbekannt", "alarm", farm=farm)
+        ip = ipaddress.ip_address(src)
+        if self.cidrs and not any(ip in c for c in self.cidrs):
+            raise Denied("unerwartetes_netzsegment", "alarm")
+        mc = x509.load_pem_x509_certificate(req["machine_cert"].encode())
+        try:
+            self.ca_cert.public_key().verify(mc.signature, mc.tbs_certificate_bytes, padding.PKCS1v15(), mc.signature_hash_algorithm)
+        except Exception:
+            raise Denied("zertifikat_ungueltig", "alarm")
+        cn = mc.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if not cn or cn[0].value != host or hex(mc.serial_number) != h.get("cert_serial"):
+            raise Denied("zertifikat_ungueltig", "alarm")
+        msg = f"keyleash-maschinenschluessel|{host}|{farm}|{req['nonce']}".encode()
+        try:
+            mc.public_key().verify(b64d(req["sig"]), msg, padding.PKCS1v15(), hashes.SHA256())
+        except Exception:
+            raise Denied("signatur_ungueltig", "alarm")
+        rot = max(60, int(f.get("rotate_s", 3600)))
+        now = time.time()
+        epoch = int(now // rot)
+        d = state_dir("server", "mk")
+        path = os.path.join(d, f"{farm}.json")
+        cur = json.load(open(path)) if os.path.exists(path) else {}
+        if cur.get("epoch") != epoch:
+            prev = {k: cur[k] for k in ("epoch", "validation_key", "decryption_key")} if cur.get("epoch") is not None else None
+            cur = {"epoch": epoch, "validation_key": secrets.token_bytes(64).hex().upper(),
+                   "decryption_key": secrets.token_bytes(32).hex().upper(), "previous": prev}
+            write(path, json.dumps(cur))
+            self.siem.log("machine_key_rotiert", farm, src, "info", periode=epoch, laufzeit_s=rot)
+        self.siem.log("machine_key_ausgegeben", host, src, "info", farm=farm, periode=epoch)
+        return {"farm": farm, "epoch": epoch, "validation_key": cur["validation_key"],
+                "decryption_key": cur["decryption_key"], "validation": "HMACSHA256", "decryption": "AES",
+                "valid_until": (epoch + 1) * rot, "rotate_s": rot}
 
     # ---- SIEM-Rückkanal: nur sperren -----------------------------------------
 
@@ -918,12 +1172,27 @@ class Server:
             h.pop("rsig", None)
             for k in ("sig_purposes_known", "sig_purpose_first", "sig_pwin", "sig_palarm"):
                 h.pop(k, None)
+        elif action == "mkaccept":
+            h["mk_accept_next"] = True
+        elif action == "code-register":
+            from cryptography.hazmat.primitives.asymmetric import ed25519
+            if not isinstance(serialization.load_pem_public_key(req["watch_pub"].encode()), ed25519.Ed25519PublicKey):
+                raise ValueError("watch_pub: Ed25519")
+            old = h.get("code") or {}
+            h["code"] = {"watch_pub": req["watch_pub"], "baseline": old.get("baseline"),
+                         "baseline_hash": old.get("baseline_hash"), "ok": old.get("ok", True)}
+        elif action == "codeaccept":
+            if not h.get("code"):
+                raise Denied("code_waechter_unbekannt")
+            h["code"]["accept_next"] = True
+        elif action == "code-off":
+            h.pop("code", None)
         elif action == "forget":
             del self.state.hosts[host]
         else:
             raise Denied("unbekannte_aktion")
         self.state.save()
-        self.siem.log(f"admin_{action}", host, src, "warn")
+        self.siem.log("admin_" + action.replace("-", "_"), host, src, "warn")
         if h.get("remote") and isinstance(self.remote, ksigner.SignerKeys):
             # Sperren nimmt der Signer vom Server an; Aufheben, Vergessen und Zurücksetzen nur vom Admin
             # (root bzw. KEYLEASH_REMOTESIGN_ADMIN_USER). Im Betrieb erledigt das keyleash-admin direkt.
@@ -1015,7 +1284,10 @@ def make_handler(srv: Server):
               "/enroll/purpose": srv.enroll_purpose,
               "/cert/nonce": srv.cert_nonce, "/cert/short": srv.short_cert,
               "/remote/nonce": srv.remote_nonce, "/remote/sign": srv.remote_sign,
-              "/siem/revoke": srv.siem_revoke}
+              "/remote/decrypt": srv.remote_decrypt, "/remote/cert": srv.remote_cert,
+              "/code/report": srv.code_report,
+              "/siem/revoke": srv.siem_revoke,
+              "/mk/nonce": srv.mk_nonce, "/mk/fetch": srv.mk_fetch}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1136,6 +1408,15 @@ def main():
                     help=T("feste Obergrenze in der Lernphase", "fixed upper limit during the learning phase"))
     ap.add_argument("--sig-window", type=float, default=float(cfg("KEYLEASH_SIG_WINDOW", "3600")),
                     help=T("Zeitfenster in Sekunden, in dem neue Zwecke summiert werden", "time window in seconds over which new purposes are summed"))
+    ap.add_argument("--code-max-age", type=float, default=float(cfg("KEYLEASH_CODE_MAX_AGE", "60")),
+                    help=T("Code-Prüfung: Bericht des Wächters höchstens so alt (s)", "code check: watcher report at most this old (s)"))
+    ap.add_argument("--code-skew", type=float, default=float(cfg("KEYLEASH_CODE_SKEW", "120")))
+    ap.add_argument("--code-strict", action="store_true", default=cfg("KEYLEASH_CODE_STRICT") == "1",
+                    help=T("Code-Prüfung: bei verändertem Code das System sperren (sonst nur verweigern, solange verändert)",
+                           "code check: revoke the host on changed code (otherwise only refuse while changed)"))
+    ap.add_argument("--remote-decrypt-limit", type=int, default=int(cfg("KEYLEASH_REMOTE_DECRYPT_LIMIT", "120")),
+                    help=T("Signaturdienst: höchstens so viele Entschlüsselungen (Always Encrypted) je System und Zweck im Zeitfenster",
+                           "signing service: at most this many decryptions (Always Encrypted) per host and purpose within the time window"))
     ap.add_argument("--remote-limit", type=int, default=int(cfg("KEYLEASH_REMOTE_LIMIT", "10")),
                     help=T("Signaturdienst: höchstens so viele Signaturen je System und Zweck im Zeitfenster",
                            "signing service: at most this many signatures per host and purpose within the time window"))

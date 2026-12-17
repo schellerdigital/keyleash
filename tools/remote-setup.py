@@ -4,7 +4,8 @@
 
   remote-setup.py add HOST --purpose ZWECK [--purpose …] --client-pub DATEI [--ip ADRESSE]
 
-Legt für jeden Zweck einen ECDSA-P-256-Schlüssel an – im NetHSM (KEYLEASH_KEYSTORE=nethsm; dafür
+Legt für jeden Zweck einen ECDSA-P-256-Schlüssel an (Zwecke "ae-…": RSA-2048 zum Entschlüsseln und
+Signieren, Spalten-Hauptschlüssel für SQL Server Always Encrypted) – im NetHSM (KEYLEASH_KEYSTORE=nethsm; dafür
 wird das Administrator-Passwort abgefragt oder aus KEYLEASH_NETHSM_ADMIN_PASS gelesen und nie
 gespeichert) oder im Lab ohne NetHSM als Datei unter state/server/remote/ – und trägt das System mit
 seinem Anmeldeschlüssel (Ed25519, erzeugt mit agent/remote.py init) und optional seiner festen
@@ -54,7 +55,7 @@ def main():
     for p in a.purpose:
         kid = remote.key_id(a.host, p)
         if keys.nethsm or not sock:      # Dateischlüssel legt bei getrenntem Signer dieser selbst an
-            keys.create(kid, admin)
+            keys.create(kid, admin, rsa_decrypt=remote.is_decrypt_purpose(p))
         where = T("im NetHSM", "in the NetHSM") if keys.nethsm else T("als Datei beim Signaturdienst", "as a file at the signing service")
         print(f"  ✔ {T('Schlüssel', 'key')} '{p}' ({kid}) {where}")
     if sock:   # getrennter Signaturdienst: eigenes Verzeichnis, nur der Admin trägt ein

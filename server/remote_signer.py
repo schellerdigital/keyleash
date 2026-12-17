@@ -15,7 +15,7 @@ against the signer's OWN registry, and the signer counts by itself.
 
 Schnittstelle: Unix-Socket, je Verbindung eine JSON-Zeile hin und eine zurück. Wer fragt, erkennt
 der Signer am Kernel (SO_PEERCRED), nicht an einer Behauptung in der Anfrage:
-  Server (KEYLEASH_REMOTESIGN_CLIENT_USER): sign, public, revoke, ping
+  Server (KEYLEASH_REMOTESIGN_CLIENT_USER): sign, decrypt, public, revoke, ping
   Admin  (root oder KEYLEASH_REMOTESIGN_ADMIN_USER): zusätzlich register, unrevoke, forget, status
 Sperren darf der Server, aufheben nur der Admin.
 
@@ -68,6 +68,7 @@ class Signer:
         self.log_path = os.path.join(self.dir, "remotesign.jsonl")
         self.keys = kremote.RemoteKeys(self.dir)
         self.limit = int(cfg("KEYLEASH_REMOTESIGN_LIMIT") or cfg("KEYLEASH_REMOTE_LIMIT", "10"))
+        self.decrypt_limit = int(cfg("KEYLEASH_REMOTESIGN_DECRYPT_LIMIT") or cfg("KEYLEASH_REMOTE_DECRYPT_LIMIT", "120"))
         self.window = float(cfg("KEYLEASH_REMOTESIGN_WINDOW") or cfg("KEYLEASH_SIG_WINDOW", "3600"))
         self.lock = threading.Lock()
         self.reg = json.load(open(self.path)) if os.path.exists(self.path) else {"hosts": {}, "nonces": {}}
@@ -115,6 +116,8 @@ class Signer:
                                             serialization.PublicFormat.SubjectPublicKeyInfo).decode()}
         if op == "sign":
             return self.sign(req)
+        if op == "decrypt":
+            return self.decrypt(req)
         if op == "revoke":
             return self.set_revoked(req["host"], True, role)
         if role != "admin":
@@ -156,13 +159,14 @@ class Signer:
             kid = kremote.key_id(host, p)
             if self.keys.nethsm:
                 self.keys.public(kid)         # im NetHSM legt remote-setup.py ihn mit Admin-Rechten an
-            else:
-                self.keys.create(kid)         # Datei: der Signer legt ihn selbst an (gehört ihm)
+            else:                             # Datei: der Signer legt ihn selbst an (gehört ihm)
+                self.keys.create(kid, rsa_decrypt=kremote.is_decrypt_purpose(p))
             purposes[str(p)] = kid
         with self.lock:
             old = self.reg["hosts"].get(host, {})
             self.reg["hosts"][host] = {"client_pub": req["client_pub"], "purposes": purposes,
-                                       "revoked": old.get("revoked", False), "rsig": old.get("rsig", [])}
+                                       "revoked": old.get("revoked", False), "rsig": old.get("rsig", []),
+                                       "rdec": old.get("rdec", [])}
             self.save()
         self.log("eingetragen", host, zwecke=sorted(purposes))
         return {"ok": True, "purposes": purposes}
@@ -216,6 +220,49 @@ class Signer:
         sig = self.keys.sign(kid, bytes.fromhex(digest_hex))
         self.log("signiert", host, zweck=purpose, anzahl_fenster=used + 1)
         return {"signature": b64e(sig), "count": used + 1, "limit": self.limit}
+
+
+    def decrypt(self, req):
+        """Spaltenschlüssel öffnen (Zwecke "ae-…"). Dieselben Prüfungen wie beim Signieren, eigene Zählung."""
+        import hashlib
+        from cryptography.hazmat.primitives import serialization
+        host, purpose, nonce = str(req["host"]), str(req["purpose"]), str(req["nonce"])
+        ct = b64d(req["ct"])
+        h = self.reg["hosts"].get(host)
+        if not h:
+            raise Denied("signer_unbekannt")
+        if h["revoked"]:
+            raise Denied("signer_gesperrt")
+        kid = h["purposes"].get(purpose)
+        if not kid or not kremote.is_decrypt_purpose(purpose):
+            raise Denied("signer_zweck_unbekannt")
+        if not 0 < len(ct) <= 1024:
+            raise Denied("signer_chiffrat_ungueltig")
+        pub = serialization.load_pem_public_key(h["client_pub"].encode())
+        try:
+            pub.verify(b64d(req["sig"]), kremote.decrypt_message(host, purpose, nonce, hashlib.sha256(ct).hexdigest()))
+        except Exception:
+            self.log("anmeldung_falsch", host, zweck=purpose, aktion="decrypt")
+            raise Denied("signer_anmeldung_falsch")
+        now = time.time()
+        with self.lock:
+            self.reg["nonces"] = {k: v for k, v in self.reg["nonces"].items() if v > now}
+            if nonce in self.reg["nonces"]:
+                self.log("wiederholung", host, zweck=purpose, aktion="decrypt")
+                raise Denied("signer_wiederholung")
+            win = [e for e in h.get("rdec", []) if e[0] > now - self.window]
+            used = sum(1 for e in win if e[1] == purpose)
+            if used >= self.decrypt_limit:
+                h["rdec"] = win
+                self.log("menge_ueberschritten", host, zweck=purpose, grenze=self.decrypt_limit, aktion="decrypt")
+                raise Denied("signer_menge_ueberschritten")
+            self.reg["nonces"][nonce] = now + NONCE_TTL
+            win.append([now, purpose])
+            h["rdec"] = win
+            self.save()
+        pt = self.keys.decrypt(kid, ct)
+        self.log("entschluesselt", host, zweck=purpose, anzahl_fenster=used + 1)
+        return {"plaintext": b64e(pt), "count": used + 1, "limit": self.decrypt_limit}
 
 
 class Handler(socketserver.StreamRequestHandler):
